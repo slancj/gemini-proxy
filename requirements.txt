@@ -1,7 +1,0 @@
-aiohttp
-flask
-flask-cors
-pillow
-selenium
-undetected-chromedriver
-setuptools

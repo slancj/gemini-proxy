@@ -1,0 +1,24 @@
+[project]
+name = "gemini-proxy"
+version = "0.2.0"
+description = "Minimal stealth Patchright + FastAPI OpenAI-compatible proxy for Google Search AI Mode"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.6.0",
+    "patchright>=1.49.0",
+    "selectolax>=0.3.26",
+    "pillow>=11.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "httpx>=0.27.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

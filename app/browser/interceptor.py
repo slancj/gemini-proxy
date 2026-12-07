@@ -1,0 +1,583 @@
+"""Push-based `/async/folif` stream interceptor and selectolax HTML parser."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import time
+from typing import TYPE_CHECKING, AsyncIterator
+
+from selectolax.lexbor import LexborHTMLParser, LexborNode
+
+from app.config import settings
+
+if TYPE_CHECKING:
+    from app.browser.manager import PageSlot
+
+INTERCEPTOR_JS = r"""
+(() => {
+    if (window.__folifHookInstalled) return;
+    window.__folifHookInstalled = true;
+
+    const extractUrl = (input) => {
+        if (typeof input === "string") return input;
+        if (input && typeof input.url === "string") return input.url;
+        if (input && typeof input.href === "string") return input.href;
+        return "";
+    };
+    const isFolif = (u) => typeof u === "string" && u.includes("/async/folif");
+    const emit = (payload) => {
+        try {
+            if (typeof window.__proxyFolifEvent === "function") {
+                window.__proxyFolifEvent(payload);
+            }
+        } catch (e) {}
+    };
+
+    const origFetch = window.fetch;
+    window.fetch = async function(input, init) {
+        const url = extractUrl(input);
+        const match = isFolif(url) && (!init || !init.__fromProxy);
+        if (match) emit({ type: "start", url });
+        try {
+            const response = await origFetch.apply(this, arguments);
+            if (match) {
+                const cloned = response.clone();
+                if (cloned.body && cloned.body.getReader) {
+                    (async () => {
+                        const reader = cloned.body.getReader();
+                        const decoder = new TextDecoder();
+                        try {
+                            while (true) {
+                                const { done, value } = await reader.read();
+                                if (done) break;
+                                const chunk = decoder.decode(value, { stream: true });
+                                if (chunk) emit({ type: "chunk", chunk });
+                            }
+                            const tail = decoder.decode();
+                            if (tail) emit({ type: "chunk", chunk: tail });
+                        } catch (e) {
+                        } finally {
+                            emit({ type: "end" });
+                        }
+                    })();
+                } else {
+                    cloned.text()
+                        .then((text) => { if (text) emit({ type: "chunk", chunk: text }); })
+                        .catch(() => {})
+                        .finally(() => emit({ type: "end" }));
+                }
+            }
+            return response;
+        } catch (err) {
+            if (match) emit({ type: "end" });
+            throw err;
+        }
+    };
+
+    const origOpen = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function(method, url) {
+        try {
+            const urlStr = extractUrl(url);
+            if (isFolif(urlStr)) {
+                let lastLen = 0;
+                this.addEventListener("loadstart", () => {
+                    lastLen = 0;
+                    emit({ type: "start", url: urlStr });
+                });
+                const drain = () => {
+                    try {
+                        const fullText = this.responseText || "";
+                        if (fullText.length > lastLen) {
+                            const chunk = fullText.slice(lastLen);
+                            lastLen = fullText.length;
+                            emit({ type: "chunk", chunk });
+                        }
+                    } catch (e) {}
+                };
+                this.addEventListener("progress", drain);
+                this.addEventListener("readystatechange", () => {
+                    if (this.readyState === 3 || this.readyState === 4) drain();
+                    if (this.readyState === 4) emit({ type: "end" });
+                });
+                this.addEventListener("error", () => emit({ type: "end" }));
+                this.addEventListener("abort", () => emit({ type: "end" }));
+                this.addEventListener("timeout", () => emit({ type: "end" }));
+            }
+        } catch (e) {}
+        return origOpen.apply(this, arguments);
+    };
+})();
+"""
+
+SEND_CHAT_MESSAGE_JS = r"""
+async (message) => {
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    const isVisible = (el) => {
+        if (!el || !el.isConnected) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10 && el.offsetParent !== null;
+    };
+    const findInputBox = () => {
+        const els = Array.from(document.querySelectorAll(
+            ".ITIRGe, textarea, [role='textbox'], div[contenteditable='true']"
+        )).filter(isVisible);
+        return els.length ? els[els.length - 1] : null;
+    };
+    const findSendButton = () => {
+        const btns = Array.from(document.querySelectorAll(
+            ".uMMzHc.OEueve, button[aria-label*='Send'], button[aria-label*='Submit'], button[type='submit']"
+        )).filter(el => el && el.isConnected && el.offsetParent !== null && !el.disabled);
+        return btns.length ? btns[btns.length - 1] : null;
+    };
+
+    try {
+        for (const s of [
+            "button[aria-label*='Close']",
+            "button[aria-label*='Dismiss']",
+            "button[aria-label*='Stay signed out']",
+            "div[role='dialog'] button"
+        ]) {
+            const b = document.querySelector(s);
+            if (b && b.offsetParent !== null) { b.click(); break; }
+        }
+
+        let box = findInputBox();
+        if (!box) return { ok: false, reason: "no_input_box" };
+
+        box.scrollIntoView({ block: "center" });
+        box.click();
+        box.focus();
+        await sleep(70);
+
+        box = findInputBox() || document.activeElement;
+        if (!box) return { ok: false, reason: "lost_input_box" };
+        box.focus();
+
+        let inserted = false;
+        try {
+            document.execCommand("selectAll", false, null);
+            inserted = document.execCommand("insertText", false, message);
+        } catch (e) { inserted = false; }
+
+        const currentVal = ((box.value !== undefined ? box.value : box.innerText) || "").trim();
+        if (!inserted || !currentVal) {
+            if ("value" in box) {
+                const proto = box.tagName === "TEXTAREA"
+                    ? window.HTMLTextAreaElement.prototype
+                    : window.HTMLInputElement.prototype;
+                const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+                if (nativeSetter) nativeSetter.call(box, message);
+                else box.value = message;
+            } else {
+                box.textContent = message;
+            }
+        }
+
+        box.dispatchEvent(new InputEvent("input", { bubbles: true, data: message, inputType: "insertText" }));
+        box.dispatchEvent(new Event("change", { bubbles: true }));
+        await sleep(140);
+
+        const sendBtn = findSendButton();
+        if (sendBtn) {
+            sendBtn.click();
+            await sleep(80);
+        }
+
+        const afterBox = findInputBox();
+        const remaining = afterBox
+            ? ((afterBox.value !== undefined ? afterBox.value : afterBox.innerText) || "").trim()
+            : "";
+
+        if (!sendBtn || remaining === message.trim()) {
+            const target = afterBox || document.activeElement;
+            if (target && target.isConnected) {
+                target.focus();
+                const evInit = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+                target.dispatchEvent(new KeyboardEvent("keydown", evInit));
+                target.dispatchEvent(new KeyboardEvent("keypress", evInit));
+                target.dispatchEvent(new KeyboardEvent("keyup", evInit));
+            }
+            return { ok: true, needsEnterKey: true };
+        }
+        return { ok: true, needsEnterKey: false };
+    } catch (err) {
+        return { ok: false, error: err.toString() };
+    }
+}
+"""
+
+_NOISE_SELECTOR = (
+    "script, style, noscript, svg, button, "
+    "[data-ignore-copy], [data-xid='Gd7Hsc'], [data-subtree='aimba'], "
+    "[data-key='aimhl'], [role='dialog'], [role='alert'], [role='status'], "
+    "h3.MheKwc, [data-container-id='4'], [data-container-id='rhs-col']"
+)
+_BLOCK_SELECTOR = ".n6owBd.awi2gc, .AHmQrc, ul.XSq4R, ol.XSq4R, table, pre"
+_ATTACHMENT_BANNER_RE = re.compile(r"^\s*You sent:[^\n]*(?:\n|$)", re.IGNORECASE)
+_THINKING_PLACEHOLDERS = {
+    "thinking",
+    "thinking...",
+    "searching",
+    "searching...",
+    "generating",
+    "generating...",
+    "looking up",
+}
+
+
+def strip_attachment_banner(text: str) -> str:
+    """Removes Google's screen-reader prefix from turns that include attachments."""
+    if not text:
+        return text
+    return _ATTACHMENT_BANNER_RE.sub("", text, count=1).strip()
+
+
+def is_thinking_placeholder(text: str) -> bool:
+    """Returns True when text is only a transient Google AI loading label."""
+    cleaned = text.strip().lower()
+    return not cleaned or cleaned in _THINKING_PLACEHOLDERS
+
+
+_BLOCK_TAGS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "tr", "li"}
+
+
+def _clean_ws(text: str) -> str:
+    text = re.sub(r"[ \t]+", " ", text)
+    text = re.sub(r" *\n *", "\n", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
+    return text.strip()
+
+
+def _normalize_math_nodes(root: LexborNode) -> None:
+    """Replaces Google AI Mode / KaTeX math widgets with raw LaTeX delimiters."""
+    for math_root in root.css("[data-xpm-copy-root]"):
+        latex = math_root.attributes.get("data-xpm-latex")
+        if not latex:
+            inner = math_root.css_first("[data-xpm-latex]")
+            if inner is not None:
+                latex = inner.attributes.get("data-xpm-latex")
+        if latex:
+            latex = latex.strip()
+            is_block = math_root.attributes.get("data-xpm-math-type") == "block"
+            math_root.replace_with(f"\n\n$${latex}$$\n\n" if is_block else f"${latex}$")
+
+    for katex in root.css(".katex"):
+        ann = katex.css_first("annotation[encoding='application/x-tex']")
+        if ann is not None:
+            latex = ann.text(separator="").strip()
+            if latex:
+                parent = katex.parent
+                is_block = parent is not None and "katex-display" in (
+                    parent.attributes.get("class") or ""
+                )
+                katex.replace_with(f"\n\n$${latex}$$\n\n" if is_block else f"${latex}$")
+
+    # Strip any remaining MathML screen-reader annotations so they don't leak prose.
+    for ann in root.css("math annotation[encoding='text/plain']"):
+        ann.decompose()
+
+
+def _collect_inline_aware_text(node: LexborNode) -> str:
+    """Extracts text preserving inline continuity while breaking on block tags."""
+    out: list[str] = []
+
+    def _walk(cur: LexborNode) -> None:
+        tag = (cur.tag or "").lower()
+        if tag == "-text":
+            out.append(cur.text(separator=""))
+            return
+        if tag == "br":
+            out.append("\n")
+            return
+        if tag == "td" or tag == "th":
+            child = cur.child
+            while child is not None:
+                _walk(child)
+                child = child.next
+            out.append("\t")
+            return
+
+        is_block = tag in _BLOCK_TAGS
+        if is_block and out and not out[-1].endswith("\n"):
+            out.append("\n")
+
+        child = cur.child
+        while child is not None:
+            _walk(child)
+            child = child.next
+
+        if is_block and out and not out[-1].endswith("\n"):
+            out.append("\n")
+
+    _walk(node)
+    return "".join(out)
+
+
+def _extract_pre_code(block: LexborNode) -> str:
+    """Extracts a `<pre>` code block without splitting syntax-highlight spans."""
+    for br in block.css("br"):
+        br.replace_with("\n")
+    raw_code = block.text(separator="").replace("\r\n", "\n").strip("\n")
+    if not raw_code.strip():
+        return ""
+
+    lang = ""
+    parent = block.parent
+    while parent is not None:
+        if "rq1a2" in (parent.attributes.get("class") or ""):
+            lbl = parent.css_first(".GlO4G")
+            if lbl is not None:
+                lang = lbl.text(separator="").strip().lower()
+            break
+        parent = parent.parent
+
+    return f"```{lang}\n{raw_code}\n```"
+
+
+def _extract_node_text(root: LexborNode) -> str:
+    for noise in root.css(_NOISE_SELECTOR):
+        noise.decompose()
+    _normalize_math_nodes(root)
+
+    raw_blocks = root.css(_BLOCK_SELECTOR)
+    if raw_blocks:
+        parts: list[str] = []
+        seen_ids: set[int] = set()
+        for block in raw_blocks:
+            # Skip nested blocks whose ancestor is already in raw_blocks
+            parent = block.parent
+            nested = False
+            while parent is not None:
+                if parent.mem_id in seen_ids:
+                    nested = True
+                    break
+                parent = parent.parent
+            if nested:
+                continue
+            seen_ids.add(block.mem_id)
+
+            tag = (block.tag or "").lower()
+            if tag == "pre":
+                fenced = _extract_pre_code(block)
+                if fenced:
+                    parts.append(fenced)
+            elif tag == "ol":
+                items = [
+                    f"{idx}. {_clean_ws(_collect_inline_aware_text(li))}"
+                    for idx, li in enumerate(block.css("li"), 1)
+                ]
+                items = [it for it in items if not re.match(r"^\d+\.\s*$", it)]
+                if items:
+                    parts.append("\n".join(items))
+            elif tag == "ul":
+                items = [
+                    f"• {_clean_ws(_collect_inline_aware_text(li))}"
+                    for li in block.css("li")
+                ]
+                items = [it for it in items if it != "•"]
+                if items:
+                    parts.append("\n".join(items))
+            else:
+                txt = _clean_ws(_collect_inline_aware_text(block))
+                if txt:
+                    parts.append(txt)
+        if parts:
+            return "\n\n".join(parts).strip()
+
+    return _clean_ws(_collect_inline_aware_text(root))
+
+
+def extract_folif_text(raw_html: str) -> tuple[str, str]:
+    """Parses accumulated `/async/folif` HTML into `(short_answer, full_response)`."""
+    if not raw_html:
+        return "", ""
+
+    clean_html = re.sub(r"^\)\]\}'\s*", "", raw_html)
+    tree = LexborHTMLParser(clean_html)
+    body = tree.body or tree.root
+    if body is None:
+        return "", ""
+
+    aimfl_blocks = [
+        el.text(separator="\n").strip()
+        for el in body.css("[data-subtree='aimfl']")
+        if el.text(separator="\n").strip()
+    ]
+    short_answer = aimfl_blocks[-1] if aimfl_blocks else ""
+
+    roots = body.css("[data-target-container-id='5']") or [body]
+    full_parts = [part for r in roots if (part := _extract_node_text(r))]
+    full_text = "\n\n".join(full_parts).strip()
+
+    if not full_text and short_answer:
+        full_text = short_answer
+    if not short_answer and full_text:
+        short_answer = full_text
+
+    short_answer = strip_attachment_banner(short_answer)
+    full_text = strip_attachment_banner(full_text)
+    if is_thinking_placeholder(full_text):
+        return "", ""
+    return short_answer, full_text
+
+
+async def _scrape_dom_fallback(page) -> tuple[str, bool, bool]:
+    """Fallback DOM scrape returning `(full_text, dom_complete, stop_visible)`."""
+    try:
+        res = await page.evaluate(
+            """() => {
+                const stopVisible = Array.from(document.querySelectorAll(
+                    "button[aria-label*='Stop'], [role='button'][aria-label*='Stop']"
+                )).some(el => el && el.offsetParent !== null);
+                let containers = Array.from(document.querySelectorAll("[data-container-id='main-col']"));
+                if (!containers.length) containers = Array.from(document.querySelectorAll("[data-scope-id='turn']"));
+                if (!containers.length) containers = Array.from(document.querySelectorAll("[data-subtree='aimc']"));
+                if (!containers.length) return { html: "", complete: false, stopVisible };
+                const latest = containers[containers.length - 1];
+                const root = latest.closest("[data-scope-id='turn'], [data-subtree='aimc']") || latest.parentElement || latest;
+                const btns = Array.from(root.querySelectorAll(
+                    "button[aria-label='Copy text'], button[aria-label='Good response'], button[aria-label='Bad response']"
+                ));
+                const enabled = btns.length > 0 && btns.every(
+                    b => !b.disabled && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true"
+                );
+                return { html: latest.outerHTML || "", complete: enabled && !stopVisible, stopVisible };
+            }"""
+        )
+        if not res or not isinstance(res, dict):
+            return "", False, False
+        stop_visible = bool(res.get("stopVisible", False))
+        if not res.get("html"):
+            return "", False, stop_visible
+        _, full_text = extract_folif_text(res["html"])
+        return full_text, bool(res.get("complete", False)), stop_visible
+    except Exception:
+        return "", False, False
+
+
+async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
+    """Consumes pushed `/async/folif` events from `slot.queue` with a DOM fallback."""
+    start = time.monotonic()
+    raw_buffer: list[str] = []
+    active_streams = 0
+    stream_completed_once = False
+    emitted_full = ""
+    last_change_time = time.monotonic()
+    has_received_content = False
+    dom_complete = False
+
+    while True:
+        elapsed = time.monotonic() - start
+        remaining = settings.max_wait - elapsed
+        if remaining <= 0:
+            break
+
+        grace = settings.post_complete_grace if (stream_completed_once or dom_complete) else settings.stable_for
+        wait_timeout = min(remaining, grace if (has_received_content and active_streams == 0) else 0.5)
+
+        try:
+            event = await asyncio.wait_for(slot.queue.get(), timeout=max(0.05, wait_timeout))
+            etype = event.get("type")
+            if etype == "start":
+                active_streams += 1
+                last_change_time = time.monotonic()
+            elif etype == "chunk":
+                chunk = event.get("chunk") or ""
+                if chunk:
+                    raw_buffer.append(chunk)
+                    last_change_time = time.monotonic()
+                    _, full_text = extract_folif_text("".join(raw_buffer))
+                    if full_text and full_text != emitted_full:
+                        has_received_content = True
+                        delta = (
+                            full_text[len(emitted_full):]
+                            if full_text.startswith(emitted_full)
+                            else full_text
+                        )
+                        emitted_full = full_text
+                        if delta:
+                            yield {
+                                "status": "streaming",
+                                "delta": delta,
+                                "full_text": emitted_full,
+                                "done": False,
+                            }
+            elif etype == "end":
+                active_streams = max(0, active_streams - 1)
+                if active_streams == 0:
+                    stream_completed_once = True
+                last_change_time = time.monotonic()
+        except asyncio.TimeoutError:
+            pass
+
+        if not has_received_content and (time.monotonic() - start) >= 2.0 and active_streams == 0:
+            dom_text, dom_complete, _ = await _scrape_dom_fallback(slot.page)
+            if dom_text and dom_text != emitted_full:
+                has_received_content = True
+                delta = dom_text[len(emitted_full):] if dom_text.startswith(emitted_full) else dom_text
+                emitted_full = dom_text
+                last_change_time = time.monotonic()
+                if delta:
+                    yield {
+                        "status": "streaming",
+                        "delta": delta,
+                        "full_text": emitted_full,
+                        "done": False,
+                    }
+
+        idle = time.monotonic() - last_change_time
+        if has_received_content and active_streams == 0:
+            required_idle = (
+                settings.post_complete_grace
+                if (stream_completed_once or dom_complete)
+                else settings.stable_for
+            )
+            if idle >= required_idle:
+                dom_text, dom_complete, stop_visible = await _scrape_dom_fallback(slot.page)
+                if dom_text and len(dom_text) > len(emitted_full):
+                    delta = dom_text[len(emitted_full):] if dom_text.startswith(emitted_full) else dom_text
+                    emitted_full = dom_text
+                    last_change_time = time.monotonic()
+                    if delta:
+                        yield {
+                            "status": "streaming",
+                            "delta": delta,
+                            "full_text": emitted_full,
+                            "done": False,
+                        }
+                    continue
+
+                if stop_visible:
+                    # Browser is still actively generating; reset idle and keep waiting.
+                    last_change_time = time.monotonic()
+                    continue
+
+                if len(emitted_full.strip()) < 40 and not dom_complete and idle < settings.stable_for * 2:
+                    # Guard against mid-stream fragment truncation when DOM isn't confirmed complete.
+                    continue
+
+                slot.turn_counter += 1
+                yield {
+                    "status": "success",
+                    "delta": "",
+                    "full_text": emitted_full,
+                    "done": True,
+                }
+                return
+
+    if emitted_full:
+        slot.turn_counter += 1
+        yield {
+            "status": "success",
+            "mode": "stream_timeout_partial",
+            "delta": "",
+            "full_text": emitted_full,
+            "done": True,
+        }
+    else:
+        yield {
+            "status": "not_found",
+            "message": f"Response timed out after {settings.max_wait}s.",
+            "done": True,
+        }
