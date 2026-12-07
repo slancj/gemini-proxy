@@ -426,19 +426,20 @@ def extract_folif_text(raw_html: str) -> tuple[str, str]:
     return short_answer, full_text
 
 
-async def _scrape_dom_fallback(page) -> tuple[str, bool, bool]:
+async def _scrape_dom_fallback(page, min_turn_index: int = 0) -> tuple[str, bool, bool]:
     """Fallback DOM scrape returning `(full_text, dom_complete, stop_visible)`."""
     try:
         res = await page.evaluate(
-            """() => {
+            """(minTurnIndex) => {
                 const stopVisible = Array.from(document.querySelectorAll(
                     "button[aria-label*='Stop'], [role='button'][aria-label*='Stop']"
                 )).some(el => el && el.offsetParent !== null);
                 let containers = Array.from(document.querySelectorAll("[data-container-id='main-col']"));
                 if (!containers.length) containers = Array.from(document.querySelectorAll("[data-scope-id='turn']"));
                 if (!containers.length) containers = Array.from(document.querySelectorAll("[data-subtree='aimc']"));
-                if (!containers.length) return { html: "", complete: false, stopVisible };
+                if (containers.length <= minTurnIndex) return { html: "", complete: false, stopVisible };
                 const latest = containers[containers.length - 1];
+                const target = latest.querySelector("[data-target-container-id='5']") || latest;
                 const root = latest.closest("[data-scope-id='turn'], [data-subtree='aimc']") || latest.parentElement || latest;
                 const btns = Array.from(root.querySelectorAll(
                     "button[aria-label='Copy text'], button[aria-label='Good response'], button[aria-label='Bad response']"
@@ -446,8 +447,9 @@ async def _scrape_dom_fallback(page) -> tuple[str, bool, bool]:
                 const enabled = btns.length > 0 && btns.every(
                     b => !b.disabled && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true"
                 );
-                return { html: latest.outerHTML || "", complete: enabled && !stopVisible, stopVisible };
-            }"""
+                return { html: target.outerHTML || "", complete: enabled && !stopVisible, stopVisible };
+            }""",
+            min_turn_index,
         )
         if not res or not isinstance(res, dict):
             return "", False, False
@@ -516,7 +518,7 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
             pass
 
         if not has_received_content and (time.monotonic() - start) >= 2.0 and active_streams == 0:
-            dom_text, dom_complete, _ = await _scrape_dom_fallback(slot.page)
+            dom_text, dom_complete, _ = await _scrape_dom_fallback(slot.page, slot.turn_counter)
             if dom_text and dom_text != emitted_full:
                 has_received_content = True
                 delta = dom_text[len(emitted_full):] if dom_text.startswith(emitted_full) else dom_text
@@ -538,9 +540,13 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
                 else settings.stable_for
             )
             if idle >= required_idle:
-                dom_text, dom_complete, stop_visible = await _scrape_dom_fallback(slot.page)
-                if dom_text and len(dom_text) > len(emitted_full):
-                    delta = dom_text[len(emitted_full):] if dom_text.startswith(emitted_full) else dom_text
+                dom_text, dom_complete, stop_visible = await _scrape_dom_fallback(slot.page, slot.turn_counter)
+                if (
+                    dom_text
+                    and len(dom_text) > len(emitted_full)
+                    and (not emitted_full or dom_text.startswith(emitted_full))
+                ):
+                    delta = dom_text[len(emitted_full):]
                     emitted_full = dom_text
                     last_change_time = time.monotonic()
                     if delta:

@@ -19,11 +19,10 @@ cp .env.example .env
 
 ## Known Limits & Quirks
 
-### 8,192-Character (8 KiB) URL Prompt Limit
-Initial queries are submitted via `https://www.google.com/search?udm=50&q=...` ([`app/browser/manager.py`](app/browser/manager.py)). Google silently truncates `q` at **8,192 characters** (8 KiB):
-- Prompts `<= 8,192` characters are processed in full.
-- Prompts `> 8,192` characters are silently cut off at character 8,192 — Google still returns HTTP 200 and answers based only on the first 8 KiB.
-- Workaround: Keep single prompts `<= 8,192` characters, or pass large payloads as file attachments / follow-up turns.
+### 8,192-Character (8 KiB) Per-Turn Input Cap
+Google AI Mode caps single-turn queries at **8,192 characters** (8 KiB):
+- Regular text prompts are typed into the AI Mode input box via `send_chat_message`, while single-image `lens_direct_upload` requests use `https://www.google.com/search?udm=50&q=...` (falling back to `send_chat_message` if URL encoding pushes `q` past 7,800 chars).
+- Prompts longer than `MAX_TURN_CHARS` (`7500` by default in [`app/config.py`](app/config.py)) are **automatically chunked** into multi-turn `[Part i/N]` messages on the same browser slot so the full input reaches the model without silent truncation.
 
 ### Other Notes
 - **Default model**: Google AI Mode defaults to `4 Hydrogen` (`4 Hydrogen • Everyday help`), reflected in `TARGET_MODEL_NAME=4 Hydrogen`.

@@ -124,8 +124,9 @@ def test_stream_slot_events_waits_for_part2_when_stop_visible(monkeypatch):
 
     calls = 0
 
-    async def fake_dom_scrape(_page):
+    async def fake_dom_scrape(_page, min_turn_index=0):
         nonlocal calls
+        assert min_turn_index == 0
         calls += 1
         if calls == 1:
             return "Because today is", False, True
@@ -171,3 +172,39 @@ def test_extract_folif_ignores_ui_chrome():
     short, full = extract_folif_text(html)
     assert short == ""
     assert full == ""
+
+
+def test_stream_slot_events_ignores_non_prefix_dom_overwrite(monkeypatch):
+    from app.browser import interceptor as interceptor_mod
+
+    monkeypatch.setattr(settings, "post_complete_grace", 0.05)
+    monkeypatch.setattr(settings, "stable_for", 0.1)
+    monkeypatch.setattr(settings, "max_wait", 1.0)
+
+    slot = MagicMock()
+    slot.queue = asyncio.Queue()
+    slot.turn_counter = 2
+
+    seen_turn_indices = []
+
+    async def fake_dom_scrape(_page, min_turn_index=0):
+        seen_turn_indices.append(min_turn_index)
+        # Longer than emitted_full, but does NOT start with emitted_full (e.g. extra chrome wrapper).
+        return "Extra wrapper text + Clean answer from folif stream.", True, False
+
+    monkeypatch.setattr(interceptor_mod, "_scrape_dom_fallback", fake_dom_scrape)
+
+    slot.queue.put_nowait({"type": "start"})
+    slot.queue.put_nowait(
+        {"type": "chunk", "chunk": '<div data-target-container-id="5"><div class="n6owBd awi2gc">Clean answer from folif stream.</div></div>'}
+    )
+    slot.queue.put_nowait({"type": "end"})
+
+    async def collect():
+        return [ev async for ev in interceptor_mod.stream_slot_events(slot)]
+
+    events = asyncio.run(collect())
+    assert seen_turn_indices == [2]
+    final = events[-1]
+    assert final["status"] == "success"
+    assert final["full_text"] == "Clean answer from folif stream."

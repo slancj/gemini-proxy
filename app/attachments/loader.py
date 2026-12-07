@@ -69,7 +69,8 @@ def fetch_remote_attachment(url: str) -> tuple[bytes, str]:
 
     for info in infos:
         ip = ipaddress.ip_address(info[4][0])
-        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        check_ip = getattr(ip, "ipv4_mapped", None) or ip
+        if not check_ip.is_global:
             raise ValueError("Attachment URLs pointing at private or local addresses are not allowed.")
 
     opener = urllib.request.build_opener(_NoRedirect)
@@ -132,30 +133,3 @@ def load_attachment(
     else:
         data, detected = decode_base64(cleaned), "application/octet-stream"
     return make_attachment(data, mime or detected, name, index, stem)
-
-
-def parse_files_payload(raw_files) -> list[Attachment]:
-    """Parses the `files` array accepted by `/search`."""
-    if not raw_files:
-        return []
-    if not isinstance(raw_files, list):
-        raise ValueError("'files' must be an array.")
-    if len(raw_files) > settings.max_attachments:
-        raise ValueError(f"At most {settings.max_attachments} files are allowed per request.")
-
-    out: list[Attachment] = []
-    for idx, entry in enumerate(raw_files, 1):
-        if isinstance(entry, str):
-            entry = {"data": entry}
-        if not isinstance(entry, dict):
-            raise ValueError("Each entry in 'files' must be an object or string.")
-        source = entry.get("data") or entry.get("url") or entry.get("file_data") or ""
-        out.append(
-            load_attachment(
-                source,
-                name=entry.get("name") or entry.get("filename"),
-                mime=entry.get("type") or entry.get("mime"),
-                index=idx,
-            )
-        )
-    return out

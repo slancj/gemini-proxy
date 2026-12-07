@@ -84,6 +84,7 @@ class BrowserManager:
         self._pool: list[PageSlot] = []
         self._page_to_slot: dict[Page, PageSlot] = {}
         self._pool_lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task] = set()
         self._next_slot_id = 1
         self.logged_in = False
         self.ready_event = asyncio.Event()
@@ -283,7 +284,9 @@ class BrowserManager:
                     pass
 
             if reset_in_background and not slot.page.is_closed():
-                asyncio.create_task(self._reset_slot_bg(slot))
+                task = asyncio.create_task(self._reset_slot_bg(slot))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
             else:
                 slot.busy = False
 
@@ -389,6 +392,7 @@ class BrowserManager:
                 and files
                 and len(files) == 1
                 and files[0].mime.startswith("image/")
+                and len(urllib.parse.urlencode({"q": first_query})) <= 7800
             ):
                 try:
                     vsrid, new_gsid = await lens_upload_image(slot.page, files[0])
@@ -401,16 +405,16 @@ class BrowserManager:
                         attach_err = await attach_files_to_page(slot.page, files)
                         if attach_err:
                             await self.release_slot(slot)
-                            return slot, attach_err
+                            return None, attach_err
                     if not await self.send_chat_message(slot, first_query):
                         await self.release_slot(slot)
-                        return slot, "Could not locate the Google AI chat input box."
+                        return None, "Could not locate the Google AI chat input box."
             else:
                 if files:
                     attach_err = await attach_files_to_page(slot.page, files)
                     if attach_err:
                         await self.release_slot(slot)
-                        return slot, attach_err
+                        return None, attach_err
 
                 if not await self.send_chat_message(slot, first_query):
                     await self.initialize_slot(slot)
@@ -419,10 +423,10 @@ class BrowserManager:
                         attach_err = await attach_files_to_page(slot.page, files)
                         if attach_err:
                             await self.release_slot(slot)
-                            return slot, attach_err
+                            return None, attach_err
                     if not await self.send_chat_message(slot, first_query):
                         await self.release_slot(slot)
-                        return slot, "Could not locate the Google AI chat input box."
+                        return None, "Could not locate the Google AI chat input box."
 
             for chunk in chunks[1:]:
                 last_ev = None
@@ -432,16 +436,16 @@ class BrowserManager:
                         break
                 if not last_ev or last_ev.get("status") != "success":
                     await self.release_slot(slot)
-                    return slot, (last_ev or {}).get("message") or "Intermediate chunk failed."
+                    return None, (last_ev or {}).get("message") or "Intermediate chunk failed."
                 slot.clear_queue()
                 if not await self.send_chat_message(slot, chunk):
                     await self.release_slot(slot)
-                    return slot, "Could not locate the Google AI follow-up input box."
+                    return None, "Could not locate the Google AI follow-up input box."
 
             return slot, None
         except Exception as exc:
             await self.release_slot(slot)
-            return slot, str(exc)
+            return None, str(exc)
 
 
 browser_manager = BrowserManager()

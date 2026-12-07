@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import time
 import uuid
@@ -38,7 +39,7 @@ def require_api_key(authorization: str | None = Header(default=None)) -> JSONRes
         return None
     auth = authorization or ""
     token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
-    if token != key:
+    if not hmac.compare_digest(token, key):
         return _openai_error("Incorrect API key provided.", 401, "invalid_request_error", "invalid_api_key")
     return None
 
@@ -279,6 +280,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
     async def event_stream():
         sent = ""
         finish = "stop"
+        errored = False
         try:
             yield make_sse([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None, "logprobs": None}])
             async for ev in stream_slot_events(slot):
@@ -289,6 +291,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                     yield make_sse([{"index": 0, "delta": {"content": piece}, "finish_reason": None, "logprobs": None}])
                 if ev.get("done"):
                     if ev.get("status") != "success":
+                        errored = True
                         err_body = {
                             "error": {
                                 "message": ev.get("message") or f"Response timed out after {settings.max_wait}s.",
@@ -301,9 +304,10 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                         finish = "length"
                     break
 
-            yield make_sse([{"index": 0, "delta": {}, "finish_reason": finish, "logprobs": None}])
-            if include_usage:
-                yield make_sse([], usage=_usage(prompt, sent))
+            if not errored:
+                yield make_sse([{"index": 0, "delta": {}, "finish_reason": finish, "logprobs": None}])
+                if include_usage:
+                    yield make_sse([], usage=_usage(prompt, sent))
             yield "data: [DONE]\n\n"
         finally:
             await browser_manager.release_slot(slot, reset_in_background=True)
