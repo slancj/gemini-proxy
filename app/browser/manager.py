@@ -12,8 +12,44 @@ from typing import TYPE_CHECKING
 
 from patchright.async_api import BrowserContext, Page, Playwright, async_playwright
 
-from app.browser.interceptor import INTERCEPTOR_JS, SEND_CHAT_MESSAGE_JS
+from app.browser.interceptor import INTERCEPTOR_JS, SEND_CHAT_MESSAGE_JS, stream_slot_events
 from app.config import settings
+
+
+def split_query_chunks(query: str, max_chars: int) -> list[str]:
+    """Splits prompts exceeding `max_chars` into multi-turn chunks under Google's 8 KiB URL/input cap."""
+    if max_chars <= 0 or len(query) <= max_chars:
+        return [query]
+
+    raw_chunks: list[str] = []
+    pos = 0
+    n_total = len(query)
+    while pos < n_total:
+        end = min(pos + max_chars, n_total)
+        if end < n_total:
+            # Prefer breaking at a newline or space in the last 20% of the chunk.
+            floor = pos + int(max_chars * 0.8)
+            split_at = max(query.rfind("\n", floor, end), query.rfind(" ", floor, end))
+            if split_at > floor:
+                end = split_at + 1
+        raw_chunks.append(query[pos:end])
+        pos = end
+
+    total = len(raw_chunks)
+    if total == 1:
+        return raw_chunks
+
+    wrapped: list[str] = []
+    for idx, chunk in enumerate(raw_chunks, 1):
+        if idx < total:
+            wrapped.append(
+                f"[Part {idx}/{total} — read and remember this, reply ONLY with OK until the final part]\n\n{chunk}"
+            )
+        else:
+            wrapped.append(
+                f"[Part {idx}/{total} — final part, now answer the full request using all parts above]\n\n{chunk}"
+            )
+    return wrapped
 
 if TYPE_CHECKING:
     from app.attachments.loader import Attachment
@@ -345,6 +381,9 @@ class BrowserManager:
 
             slot.clear_queue()
 
+            chunks = split_query_chunks(query, settings.max_turn_chars)
+            first_query = chunks[0]
+
             if (
                 settings.lens_direct_upload
                 and files
@@ -353,28 +392,51 @@ class BrowserManager:
             ):
                 try:
                     vsrid, new_gsid = await lens_upload_image(slot.page, files[0])
-                    await self.submit_via_search_url(slot, query, vsrid, new_gsid)
-                    return slot, None
+                    await self.submit_via_search_url(slot, first_query, vsrid, new_gsid)
+                    if len(chunks) == 1:
+                        return slot, None
                 except Exception as exc:
                     print(f"[PAGE #{slot.slot_id}] Direct crupload failed ({exc}); falling back to file chooser.")
-
-            if files:
-                attach_err = await attach_files_to_page(slot.page, files)
-                if attach_err:
-                    await self.release_slot(slot)
-                    return slot, attach_err
-
-            if not await self.send_chat_message(slot, query):
-                await self.initialize_slot(slot)
-                slot.clear_queue()
+                    if files:
+                        attach_err = await attach_files_to_page(slot.page, files)
+                        if attach_err:
+                            await self.release_slot(slot)
+                            return slot, attach_err
+                    if not await self.send_chat_message(slot, first_query):
+                        await self.release_slot(slot)
+                        return slot, "Could not locate the Google AI chat input box."
+            else:
                 if files:
                     attach_err = await attach_files_to_page(slot.page, files)
                     if attach_err:
                         await self.release_slot(slot)
                         return slot, attach_err
-                if not await self.send_chat_message(slot, query):
+
+                if not await self.send_chat_message(slot, first_query):
+                    await self.initialize_slot(slot)
+                    slot.clear_queue()
+                    if files:
+                        attach_err = await attach_files_to_page(slot.page, files)
+                        if attach_err:
+                            await self.release_slot(slot)
+                            return slot, attach_err
+                    if not await self.send_chat_message(slot, first_query):
+                        await self.release_slot(slot)
+                        return slot, "Could not locate the Google AI chat input box."
+
+            for chunk in chunks[1:]:
+                last_ev = None
+                async for ev in stream_slot_events(slot):
+                    last_ev = ev
+                    if ev.get("done"):
+                        break
+                if not last_ev or last_ev.get("status") != "success":
                     await self.release_slot(slot)
-                    return slot, "Could not locate the Google AI chat input box."
+                    return slot, (last_ev or {}).get("message") or "Intermediate chunk failed."
+                slot.clear_queue()
+                if not await self.send_chat_message(slot, chunk):
+                    await self.release_slot(slot)
+                    return slot, "Could not locate the Google AI follow-up input box."
 
             return slot, None
         except Exception as exc:

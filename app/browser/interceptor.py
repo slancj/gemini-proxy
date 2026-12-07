@@ -224,6 +224,10 @@ _THINKING_PLACEHOLDERS = {
     "generating...",
     "looking up",
 }
+_UI_CHROME_RE = re.compile(
+    r"^(?:shared\s+\d+\s+files?(?:\s+show\s+all)?|show\s+all)$",
+    re.IGNORECASE,
+)
 
 
 def strip_attachment_banner(text: str) -> str:
@@ -234,9 +238,9 @@ def strip_attachment_banner(text: str) -> str:
 
 
 def is_thinking_placeholder(text: str) -> bool:
-    """Returns True when text is only a transient Google AI loading label."""
-    cleaned = text.strip().lower()
-    return not cleaned or cleaned in _THINKING_PLACEHOLDERS
+    """Returns True when text is only a transient Google AI loading label or UI chrome."""
+    cleaned = re.sub(r"\s+", " ", text.strip()).lower()
+    return not cleaned or cleaned in _THINKING_PLACEHOLDERS or bool(_UI_CHROME_RE.match(cleaned))
 
 
 _BLOCK_TAGS = {"p", "div", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "tr", "li"}

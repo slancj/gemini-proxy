@@ -150,3 +150,24 @@ def test_stream_slot_events_waits_for_part2_when_stop_visible(monkeypatch):
     assert final["done"] is True
     assert final["status"] == "success"
     assert final["full_text"] == "Because today is Sunday, markets are closed."
+
+
+def test_split_query_chunks():
+    from app.browser.manager import split_query_chunks
+
+    assert split_query_chunks("short prompt", 7500) == ["short prompt"]
+
+    long_text = "".join(f"Line {i:04d}: alpha beta.\n" for i in range(500))
+    chunks = split_query_chunks(long_text, 7500)
+    assert len(chunks) == 2
+    assert chunks[0].startswith("[Part 1/2")
+    assert chunks[1].startswith("[Part 2/2")
+    assert all(len(c) < 8000 for c in chunks)
+    assert "Line 0499: alpha beta." in chunks[1]
+
+
+def test_extract_folif_ignores_ui_chrome():
+    html = '<div class="n6owBd awi2gc">Shared\n0 files\n\nShow all</div>'
+    short, full = extract_folif_text(html)
+    assert short == ""
+    assert full == ""
