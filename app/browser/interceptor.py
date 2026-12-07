@@ -225,7 +225,7 @@ _THINKING_PLACEHOLDERS = {
     "looking up",
 }
 _UI_CHROME_RE = re.compile(
-    r"^(?:shared\s+\d+\s+files?(?:\s+show\s+all)?|show\s+all)$",
+    r"^(?:shared\s+\d+\s+files?(?:\s*show\s+(?:all|less))*|(?:show\s+(?:all|less)\s*)+)$",
     re.IGNORECASE,
 )
 

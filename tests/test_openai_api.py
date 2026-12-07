@@ -168,10 +168,14 @@ def test_split_query_chunks():
 
 
 def test_extract_folif_ignores_ui_chrome():
-    html = '<div class="n6owBd awi2gc">Shared\n0 files\n\nShow all</div>'
-    short, full = extract_folif_text(html)
-    assert short == ""
-    assert full == ""
+    for snippet in (
+        "Shared\n0 files\n\nShow all",
+        "Shared\n0 files\n\nShow allShow less",
+    ):
+        html = f'<div class="n6owBd awi2gc">{snippet}</div>'
+        short, full = extract_folif_text(html)
+        assert short == ""
+        assert full == ""
 
 
 def test_stream_slot_events_ignores_non_prefix_dom_overwrite(monkeypatch):
