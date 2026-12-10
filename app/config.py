@@ -42,7 +42,7 @@ class Settings(BaseSettings):
     )
 
     # Streaming & Timeouts (seconds)
-    max_wait: float = 120.0
+    max_wait: float = 45.0
     post_complete_grace: float = 2.0
     stable_for: float = 2.4
     max_turn_chars: int = 7500
