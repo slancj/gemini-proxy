@@ -1,6 +1,7 @@
 """Tests for selectolax HTML extraction and FastAPI OpenAI routes."""
 
 import asyncio
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 from fastapi.testclient import TestClient
@@ -470,3 +471,58 @@ def test_chat_input_visible_polls_until_visible():
 
     page.evaluate = AsyncMock(return_value=False)
     assert asyncio.run(mgr._chat_input_visible(page, timeout_ms=50)) is False
+
+
+def test_dom_fallback_prefers_per_turn_containers_over_main_col():
+    from app.browser import interceptor as interceptor_mod
+
+    captured = {}
+
+    async def fake_evaluate(script, arg=None):
+        captured["script"] = script
+        captured["arg"] = arg
+        return {"html": "", "complete": False, "stopVisible": False}
+
+    page = MagicMock()
+    page.evaluate = fake_evaluate
+    result = asyncio.run(interceptor_mod._scrape_dom_fallback(page, min_turn_index=2))
+    assert result == ("", False, False)
+    assert captured["arg"] == 2
+    script = captured["script"]
+    # Per-turn selectors must be tried before the single main-col container,
+    # and the turn-index guard must only apply to per-turn containers.
+    assert script.index("[data-scope-id='turn']") < script.index("[data-container-id='main-col']")
+    assert "if (perTurn && containers.length <= minTurnIndex)" in script
+
+
+def test_send_chat_message_verifies_submission():
+    from app.browser.manager import BrowserManager, PageSlot
+
+    # JS-confirmed send: no Enter press needed.
+    mgr = BrowserManager()
+    page = MagicMock()
+    page.evaluate = AsyncMock(return_value={"ok": True, "sent": True, "needsEnterKey": False})
+    page.keyboard.press = AsyncMock()
+    slot = PageSlot(slot_id=1, page=page)
+    assert asyncio.run(mgr.send_chat_message(slot, "hello")) is True
+    page.keyboard.press.assert_not_awaited()
+
+    # Unconfirmed by JS: real Enter press, then box value cleared -> True.
+    mgr2 = BrowserManager()
+    page2 = MagicMock()
+    page2.evaluate = AsyncMock(
+        side_effect=[{"ok": False, "reason": "send_not_confirmed", "needsEnterKey": True}, ""]
+    )
+    page2.keyboard.press = AsyncMock()
+    slot2 = PageSlot(slot_id=2, page=page2)
+    assert asyncio.run(mgr2.send_chat_message(slot2, "hello")) is True
+    page2.keyboard.press.assert_awaited_once()
+
+    # Unconfirmed and box never clears: False (caller re-initializes/retries).
+    mgr3 = BrowserManager()
+    page3 = MagicMock()
+    page3.evaluate = AsyncMock(return_value={"ok": False, "reason": "send_not_confirmed", "needsEnterKey": True})
+    page3.keyboard.press = AsyncMock()
+    slot3 = PageSlot(slot_id=3, page=page3)
+    mgr3._wait_for_input_cleared = AsyncMock(return_value=False)
+    assert asyncio.run(mgr3.send_chat_message(slot3, "hello")) is False

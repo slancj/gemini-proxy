@@ -32,6 +32,23 @@ CHAT_INPUT_VISIBLE_JS = """
 }
 """
 
+# Value of the last visible chat input box ("" if none / cleared).
+CHAT_BOX_VALUE_JS = """
+() => {
+    const isVisible = (el) => {
+        if (!el || !el.isConnected) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10 && el.offsetParent !== null;
+    };
+    const els = Array.from(document.querySelectorAll(
+        ".ITIRGe, textarea, [role='textbox'], div[contenteditable='true']"
+    )).filter(isVisible);
+    if (!els.length) return "";
+    const b = els[els.length - 1];
+    return ((b.value !== undefined ? b.value : b.innerText) || "").trim();
+}
+"""
+
 
 def split_query_chunks(query: str, max_chars: int) -> list[str]:
     """Splits prompts exceeding `max_chars` into multi-turn chunks under Google's 8 KiB URL/input cap."""
@@ -509,22 +526,42 @@ class BrowserManager:
             "slots": slots,
         }
 
+    async def _wait_for_input_cleared(self, page: Page, submitted: str, timeout_ms: int = 3000) -> bool:
+        """Polls until the chat box no longer holds `submitted` (i.e. the
+        composer cleared after a send) or `timeout_ms` elapses."""
+        target = (submitted or "").strip()
+        deadline = time.monotonic() + timeout_ms / 1000
+        while True:
+            try:
+                value = await page.evaluate(CHAT_BOX_VALUE_JS)
+                if value != target:
+                    return True
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.2)
+
     async def send_chat_message(self, slot: PageSlot, message: str) -> bool:
-        """Types and submits a prompt into the Google AI search input box."""
+        """Types and submits a prompt into the Google AI search input box.
+
+        Submission is verified, not assumed: the JS send path reports
+        `sent` only once the box actually cleared, and otherwise we press
+        a real Enter key and re-check the box value before returning.
+        """
         slot.last_submitted_query = message
         try:
             res = await slot.page.evaluate(SEND_CHAT_MESSAGE_JS, message) or {}
         except Exception as exc:
             print(f"[PAGE #{slot.slot_id}] Submit failed: {exc}")
             return False
-        if not res.get("ok"):
-            return False
-        if res.get("needsEnterKey"):
-            try:
-                await slot.page.keyboard.press("Enter")
-            except Exception:
-                pass
-        return True
+        if res.get("sent"):
+            return bool(res.get("ok"))
+        try:
+            await slot.page.keyboard.press("Enter")
+        except Exception:
+            pass
+        return await self._wait_for_input_cleared(slot.page, message)
 
     async def submit_via_search_url(
         self, slot: PageSlot, query: str, vsrid: str, gsessionid: str

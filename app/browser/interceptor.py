@@ -127,7 +127,7 @@ async (message) => {
     };
     const findSendButton = () => {
         const btns = Array.from(document.querySelectorAll(
-            ".uMMzHc.OEueve, button[aria-label*='Send'], button[aria-label*='Submit'], button[type='submit']"
+            ".uMMzHc.OEueve, button[aria-label*='Send'], button[aria-label*='Submit']"
         )).filter(el => el && el.isConnected && el.offsetParent !== null && !el.disabled);
         return btns.length ? btns[btns.length - 1] : null;
     };
@@ -179,29 +179,34 @@ async (message) => {
         box.dispatchEvent(new Event("change", { bubbles: true }));
         await sleep(140);
 
+        const boxValue = (b) => b ? ((b.value !== undefined ? b.value : b.innerText) || "").trim() : "";
+        const isCleared = () => {
+            const b = findInputBox();
+            return !b || boxValue(b) !== message.trim();
+        };
+
         const sendBtn = findSendButton();
         if (sendBtn) {
             sendBtn.click();
-            await sleep(80);
-        }
-
-        const afterBox = findInputBox();
-        const remaining = afterBox
-            ? ((afterBox.value !== undefined ? afterBox.value : afterBox.innerText) || "").trim()
-            : "";
-
-        if (!sendBtn || remaining === message.trim()) {
-            const target = afterBox || document.activeElement;
-            if (target && target.isConnected) {
-                target.focus();
-                const evInit = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
-                target.dispatchEvent(new KeyboardEvent("keydown", evInit));
-                target.dispatchEvent(new KeyboardEvent("keypress", evInit));
-                target.dispatchEvent(new KeyboardEvent("keyup", evInit));
+            for (let i = 0; i < 10; i++) {
+                await sleep(120);
+                if (isCleared()) return { ok: true, needsEnterKey: false, sent: true };
             }
-            return { ok: true, needsEnterKey: true };
         }
-        return { ok: true, needsEnterKey: false };
+
+        const target = findInputBox() || document.activeElement;
+        if (target && target.isConnected) {
+            target.focus();
+            const evInit = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+            target.dispatchEvent(new KeyboardEvent("keydown", evInit));
+            target.dispatchEvent(new KeyboardEvent("keypress", evInit));
+            target.dispatchEvent(new KeyboardEvent("keyup", evInit));
+        }
+        for (let i = 0; i < 10; i++) {
+            await sleep(150);
+            if (isCleared()) return { ok: true, needsEnterKey: true, sent: true };
+        }
+        return { ok: false, reason: "send_not_confirmed", needsEnterKey: true };
     } catch (err) {
         return { ok: false, error: err.toString() };
     }
@@ -490,10 +495,14 @@ async def _scrape_dom_fallback(page, min_turn_index: int = 0) -> tuple[str, bool
                 const stopVisible = Array.from(document.querySelectorAll(
                     "button[aria-label*='Stop'], [role='button'][aria-label*='Stop']"
                 )).some(el => el && el.offsetParent !== null);
-                let containers = Array.from(document.querySelectorAll("[data-container-id='main-col']"));
-                if (!containers.length) containers = Array.from(document.querySelectorAll("[data-scope-id='turn']"));
+                let containers = Array.from(document.querySelectorAll("[data-scope-id='turn']"));
                 if (!containers.length) containers = Array.from(document.querySelectorAll("[data-subtree='aimc']"));
-                if (containers.length <= minTurnIndex) return { html: "", complete: false, stopVisible };
+                const perTurn = containers.length > 0;
+                // [data-container-id='main-col'] is one outer column for the whole
+                // chat, not one box per turn — never index it by turn.
+                if (!perTurn) containers = Array.from(document.querySelectorAll("[data-container-id='main-col']"));
+                if (!containers.length) return { html: "", complete: false, stopVisible };
+                if (perTurn && containers.length <= minTurnIndex) return { html: "", complete: false, stopVisible };
                 const latest = containers[containers.length - 1];
                 const root = latest.closest("[data-scope-id='turn'], [data-subtree='aimc']") || latest.parentElement || latest;
                 const t5 = latest.querySelector("[data-target-container-id='5']") || root.querySelector("[data-target-container-id='5']") || (minTurnIndex === 0 ? document.querySelector("[data-target-container-id='5']") : null);
@@ -598,7 +607,6 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
                         "full_text": emitted_full,
                         "done": False,
                     }
-
         idle = time.monotonic() - last_change_time
         if has_received_content and active_streams == 0:
             required_idle = (
