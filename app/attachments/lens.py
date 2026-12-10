@@ -243,19 +243,60 @@ async def attach_files_to_page(page: Page, files: list[Attachment]) -> str | Non
             file_path.write_bytes(att.data)
             tmp_paths.append(str(file_path))
 
+        async def _find_visible(loc) -> object | None:
+            for i in range(await loc.count()):
+                cand = loc.nth(i)
+                if await cand.is_visible():
+                    return cand
+            return None
+
         for path in tmp_paths:
             try:
-                add_item = page.locator("[aria-label='Add files']").first
-                if not await add_item.is_visible():
-                    plus_btn = page.locator("[aria-label*='dd files,']").first
-                    await plus_btn.click(timeout=5000)
-                    await add_item.wait_for(state="visible", timeout=5000)
+                for sel in (
+                    "button[aria-label*='Stay signed out']",
+                    "button[aria-label*='Dismiss']",
+                ):
+                    dlg_btn = await _find_visible(page.locator(sel))
+                    if dlg_btn is not None:
+                        await dlg_btn.click(timeout=1500)
+                        await asyncio.sleep(0.2)
+                        break
+
+                add_items = page.locator("button[aria-label='Add files'], [role='menuitem'][aria-label='Add files']")
+                visible_add = await _find_visible(add_items)
+                if visible_add is None:
+                    plus_btns = page.locator("button[aria-label*='dd files,'], [aria-label*='dd files,']")
+                    for attempt in range(3):
+                        vis_btn = await _find_visible(plus_btns)
+                        if vis_btn is not None:
+                            if await vis_btn.get_attribute("aria-expanded") == "true":
+                                await page.mouse.click(600, 10)
+                                await asyncio.sleep(0.3)
+                            await vis_btn.click(timeout=5000)
+                            for _ in range(15):
+                                visible_add = await _find_visible(add_items)
+                                if visible_add is not None:
+                                    break
+                                await asyncio.sleep(0.2)
+                        if visible_add is not None:
+                            break
+                        if attempt < 2:
+                            await asyncio.sleep(0.6)
+
+                if visible_add is None:
+                    visible_labels = await page.evaluate(
+                        "() => Array.from(document.querySelectorAll('[aria-label]')).filter(e => e.offsetParent !== null).map(e => e.getAttribute('aria-label')).slice(0, 20)"
+                    )
+                    return f"Could not attach file '{Path(path).name}': 'Add files' menu item did not become visible (visible={visible_labels})"
 
                 async with page.expect_file_chooser(timeout=5000) as fc_info:
-                    await add_item.click()
+                    await visible_add.click()
                 chooser = await fc_info.value
                 await chooser.set_files(path)
                 await asyncio.sleep(settings.file_upload_settle)
             except Exception as exc:
-                return f"Could not attach file '{Path(path).name}': {exc}"
+                visible_labels = await page.evaluate(
+                    "() => Array.from(document.querySelectorAll('[aria-label]')).filter(e => e.offsetParent !== null).map(e => e.getAttribute('aria-label')).slice(0, 20)"
+                )
+                return f"Could not attach file '{Path(path).name}': {exc} (visible={visible_labels})"
     return None

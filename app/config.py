@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     chrome_profile_dir: Path = Path("./chrome_profile")
     xvfb_display: str = ":99"
     max_warm_pages: int = 2
+    max_thread_pages: int = 3
+    max_thread_turns: int = 25
+    thread_ttl_seconds: float = 1200.0
     skip_browser: bool = False
 
     # Google AI Mode
@@ -33,12 +36,13 @@ class Settings(BaseSettings):
     target_model_name: str = "4 Hydrogen"
     lens_model_arv: int | None = 3
     lens_direct_upload: bool = True
+    auto_attach_long_prompt: bool = True
     openai_model_aliases: list[str] = Field(
         default_factory=lambda: ["4 Hydrogen", "gemini-4-hydrogen", "google-ai-mode", "4-hydrogen"]
     )
 
     # Streaming & Timeouts (seconds)
-    max_wait: float = 45.0
+    max_wait: float = 120.0
     post_complete_grace: float = 2.0
     stable_for: float = 2.4
     max_turn_chars: int = 7500

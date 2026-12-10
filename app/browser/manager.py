@@ -6,6 +6,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 import urllib.parse
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -65,6 +66,9 @@ class PageSlot:
     busy: bool = False
     initialized: bool = False
     turn_counter: int = 0
+    thread_id: str | None = None
+    last_used_at: float = field(default_factory=time.monotonic)
+    last_submitted_query: str = ""
 
     def clear_queue(self) -> None:
         while not self.queue.empty():
@@ -83,7 +87,7 @@ class BrowserManager:
         self._xvfb_proc: subprocess.Popen | None = None
         self._pool: list[PageSlot] = []
         self._page_to_slot: dict[Page, PageSlot] = {}
-        self._pool_lock = asyncio.Lock()
+        self._pool_cond = asyncio.Condition()
         self._bg_tasks: set[asyncio.Task] = set()
         self._next_slot_id = 1
         self.logged_in = False
@@ -219,21 +223,40 @@ class BrowserManager:
         return False
 
     async def _select_target_model(self, page: Page, model_name: str) -> None:
+        # "4 Hydrogen" is already Google AI Mode's default model; opening the popup menu
+        # needlessly can interfere with subsequent file-upload menu clicks.
+        if not model_name or model_name.strip() == "4 Hydrogen":
+            return
         try:
-            await page.evaluate(
-                """(targetModel) => {
-                    document.querySelectorAll('*').forEach(el => {
-                        const lbl = el.getAttribute('aria-label');
-                        if (lbl && lbl.includes('dd files,')) el.click();
-                    });
-                    setTimeout(() => {
-                        const option = document.querySelector(`[aria-label='${targetModel}']`);
-                        if (option) option.click();
-                    }, 500);
-                }""",
-                model_name,
-            )
-            await asyncio.sleep(0.85)
+            plus_btns = page.locator("button[aria-label*='dd files,'], [aria-label*='dd files,']")
+            total = await plus_btns.count()
+            if not total:
+                return
+            for idx in range(total):
+                btn = plus_btns.nth(idx)
+                if not await btn.is_visible():
+                    continue
+                await btn.click(timeout=3000)
+                await asyncio.sleep(0.45)
+                option = page.locator(
+                    f"[role='menuitemradio'][aria-label='{model_name}'], "
+                    f"[role='menuitemradio'][aria-label^='{model_name}']"
+                ).first
+                if await option.count() and await option.is_visible():
+                    if await option.get_attribute("aria-checked") != "true":
+                        await option.click(timeout=3000)
+                        await asyncio.sleep(0.3)
+                        return
+                # Dismiss the menu cleanly and wait for the Material backdrop to disappear.
+                await page.mouse.click(10, 10)
+                try:
+                    await page.locator("div.o8Wipc[role='presentation']").first.wait_for(
+                        state="detached", timeout=2000
+                    )
+                except Exception:
+                    pass
+                await asyncio.sleep(0.4)
+                return
         except Exception as exc:
             print(f"[MODEL] Could not select model '{model_name}': {exc}")
 
@@ -242,43 +265,137 @@ class BrowserManager:
         await slot.page.goto(settings.google_ai_home_url, wait_until="domcontentloaded")
         await asyncio.sleep(0.5)
         await slot.page.reload(wait_until="domcontentloaded")
-        await asyncio.sleep(0.8)
+        await asyncio.sleep(1.2)
         await self._select_target_model(slot.page, settings.target_model_name)
         slot.turn_counter = 0
         slot.initialized = True
 
-    async def acquire_slot(self) -> PageSlot:
-        """Acquires an idle warm page or opens a new tab in the persistent context."""
+    @staticmethod
+    def _is_thread_slot_reusable(slot: PageSlot, now: float) -> bool:
+        if slot.page.is_closed() or not slot.initialized:
+            return False
+        if slot.turn_counter >= settings.max_thread_turns:
+            return False
+        if (now - slot.last_used_at) >= settings.thread_ttl_seconds:
+            return False
+        return "google.com/search" in (slot.page.url or "")
+
+    async def acquire_slot(
+        self, thread_id: str | None = None, new_thread: bool = False
+    ) -> tuple[PageSlot, bool]:
+        """Acquires an idle page slot (or pinned thread slot) and returns `(slot, is_continuation)`."""
         assert self.context is not None, "Browser context is not initialized."
-        async with self._pool_lock:
-            for dead in [s for s in self._pool if s.page.is_closed() and not s.busy]:
-                self._pool.remove(dead)
-                self._page_to_slot.pop(dead.page, None)
+        deadline = time.monotonic() + max(30.0, settings.max_wait)
+        async with self._pool_cond:
+            while True:
+                now = time.monotonic()
+                for dead in [s for s in self._pool if s.page.is_closed() and not s.busy]:
+                    self._pool.remove(dead)
+                    self._page_to_slot.pop(dead.page, None)
 
-            for slot in self._pool:
-                if not slot.busy:
+                if thread_id:
+                    for existing in self._pool:
+                        if existing.thread_id != thread_id:
+                            continue
+                        if new_thread:
+                            existing.thread_id = None
+                            if not existing.busy:
+                                existing.initialized = False
+                            break
+                        if not existing.busy:
+                            if self._is_thread_slot_reusable(existing, now):
+                                existing.busy = True
+                                existing.last_used_at = now
+                                return existing, True
+                            existing.thread_id = None
+                            existing.initialized = False
+                            break
+                        # Same thread is currently in-flight; wait for it to finish.
+                        remaining = deadline - now
+                        if remaining <= 0:
+                            raise TimeoutError(f"Timed out waiting for busy thread '{thread_id}'.")
+                        await asyncio.wait_for(self._pool_cond.wait(), timeout=remaining)
+                        break
+                    else:
+                        existing = None
+
+                    if existing is not None and new_thread and not existing.busy:
+                        existing.busy = True
+                        existing.thread_id = thread_id
+                        existing.last_used_at = now
+                        return existing, False
+                    if existing is not None and existing.busy:
+                        continue
+
+                idle_unpinned = [s for s in self._pool if not s.busy and s.thread_id is None]
+                if idle_unpinned:
+                    slot = idle_unpinned[0]
                     slot.busy = True
-                    return slot
+                    slot.thread_id = thread_id
+                    slot.last_used_at = now
+                    return slot, False
 
-            page = await self.context.new_page()
-            slot = PageSlot(slot_id=self._next_slot_id, page=page, busy=True)
-            self._next_slot_id += 1
-            self._pool.append(slot)
-            self._page_to_slot[page] = slot
-            print(f"[POOL] Opened new Page #{slot.slot_id} (pool size={len(self._pool)})")
-            return slot
+                pool_cap = settings.max_thread_pages if thread_id else settings.max_warm_pages
+                if len(self._pool) < max(1, pool_cap):
+                    page = await self.context.new_page()
+                    slot = PageSlot(
+                        slot_id=self._next_slot_id,
+                        page=page,
+                        busy=True,
+                        thread_id=thread_id,
+                        last_used_at=now,
+                    )
+                    self._next_slot_id += 1
+                    self._pool.append(slot)
+                    self._page_to_slot[page] = slot
+                    print(f"[POOL] Opened new Page #{slot.slot_id} (pool size={len(self._pool)})")
+                    return slot, False
 
-    async def release_slot(self, slot: PageSlot, reset_in_background: bool = False) -> None:
-        """Marks a slot idle (optionally resetting it in the background) and trims excess tabs."""
-        async with self._pool_lock:
-            idle = [s for s in self._pool if not s.busy]
-            if len(self._pool) > settings.max_warm_pages and len(idle) >= 1:
+                idle_all = [s for s in self._pool if not s.busy]
+                if idle_all:
+                    victim = min(idle_all, key=lambda s: s.last_used_at)
+                    if victim.thread_id:
+                        print(f"[POOL] Evicting LRU thread '{victim.thread_id}' on Page #{victim.slot_id}")
+                    victim.busy = True
+                    victim.thread_id = thread_id
+                    victim.initialized = False
+                    victim.last_used_at = now
+                    return victim, False
+
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for an available browser page slot.")
+                await asyncio.wait_for(self._pool_cond.wait(), timeout=remaining)
+
+    async def release_slot(
+        self,
+        slot: PageSlot,
+        reset_in_background: bool = False,
+        keep_thread: bool = False,
+    ) -> None:
+        """Releases a slot, optionally preserving its pinned Google AI thread."""
+        async with self._pool_cond:
+            slot.last_used_at = time.monotonic()
+            if (
+                keep_thread
+                and slot.thread_id
+                and not slot.page.is_closed()
+                and slot.turn_counter < settings.max_thread_turns
+            ):
+                slot.busy = False
+                self._pool_cond.notify_all()
+                return
+
+            slot.thread_id = None
+            idle_unpinned = [s for s in self._pool if not s.busy and s.thread_id is None]
+            if len(self._pool) > settings.max_warm_pages and len(idle_unpinned) >= 1:
                 try:
                     if not slot.page.is_closed():
                         await slot.page.close()
                     self._pool.remove(slot)
                     self._page_to_slot.pop(slot.page, None)
                     print(f"[POOL] Closed excess idle Page #{slot.slot_id}")
+                    self._pool_cond.notify_all()
                     return
                 except Exception:
                     pass
@@ -289,6 +406,7 @@ class BrowserManager:
                 task.add_done_callback(self._bg_tasks.discard)
             else:
                 slot.busy = False
+                self._pool_cond.notify_all()
 
     async def _reset_slot_bg(self, slot: PageSlot) -> None:
         try:
@@ -296,10 +414,11 @@ class BrowserManager:
         except Exception:
             slot.initialized = False
         finally:
-            async with self._pool_lock:
+            async with self._pool_cond:
                 slot.busy = False
-                idle = [s for s in self._pool if not s.busy]
-                if len(self._pool) > settings.max_warm_pages and len(idle) > 1:
+                slot.last_used_at = time.monotonic()
+                idle_unpinned = [s for s in self._pool if not s.busy and s.thread_id is None]
+                if len(self._pool) > settings.max_warm_pages and len(idle_unpinned) > 1:
                     try:
                         if not slot.page.is_closed():
                             await slot.page.close()
@@ -307,6 +426,7 @@ class BrowserManager:
                         self._page_to_slot.pop(slot.page, None)
                     except Exception:
                         pass
+                self._pool_cond.notify_all()
 
     async def pool_status(self) -> dict:
         """Returns readiness and per-tab pool status."""
@@ -319,6 +439,7 @@ class BrowserManager:
                 "busy": s.busy,
                 "initialized": s.initialized,
                 "turns": s.turn_counter,
+                "thread_id": s.thread_id,
             }
             for s in self._pool
         ]
@@ -332,6 +453,7 @@ class BrowserManager:
 
     async def send_chat_message(self, slot: PageSlot, message: str) -> bool:
         """Types and submits a prompt into the Google AI search input box."""
+        slot.last_submitted_query = message
         try:
             res = await slot.page.evaluate(SEND_CHAT_MESSAGE_JS, message) or {}
         except Exception as exc:
@@ -350,6 +472,7 @@ class BrowserManager:
         self, slot: PageSlot, query: str, vsrid: str, gsessionid: str
     ) -> None:
         """Loads AI Mode with a Lens-uploaded image encoded in the URL."""
+        slot.last_submitted_query = query
         params: dict[str, str | int] = {
             "udm": 50,
             "q": query,
@@ -370,39 +493,67 @@ class BrowserManager:
         query: str,
         force_new: bool = False,
         files: list[Attachment] | None = None,
+        thread_id: str | None = None,
+        new_thread: bool = False,
+        latest_query: str | None = None,
     ) -> tuple[PageSlot | None, str | None]:
-        """Acquires a slot, optionally attaches files, and submits the prompt."""
+        """Acquires a slot (reusing thread when valid), optionally attaches files, and submits."""
         from app.attachments.lens import attach_files_to_page, lens_upload_image
+        from app.attachments.loader import Attachment
 
         await asyncio.wait_for(self.ready_event.wait(), timeout=60.0)
-        slot = await self.acquire_slot()
+        slot, is_continuation = await self.acquire_slot(thread_id=thread_id, new_thread=new_thread)
+        active_query = (latest_query or query) if is_continuation else query
+        file_list = list(files or [])
 
         try:
             current_url = slot.page.url or ""
-            if force_new or not slot.initialized or "google.com/search" not in current_url:
+            if not is_continuation and (force_new or not slot.initialized or "google.com/search" not in current_url):
                 await self.initialize_slot(slot)
 
             slot.clear_queue()
 
-            chunks = split_query_chunks(query, settings.max_turn_chars)
+            # For oversized prompts, upload full context as `context.txt` first.
+            if (
+                settings.auto_attach_long_prompt
+                and len(active_query) > settings.max_turn_chars
+                and len(file_list) < settings.max_attachments
+            ):
+                ctx_att = Attachment(name="context.txt", mime="text/plain", data=active_query.encode("utf-8"))
+                first_line = next((ln.strip() for ln in active_query.splitlines() if ln.strip()), "")
+                topic_hint = f"\n\nSummary: {first_line[:300]}" if first_line else ""
+                short_query = (
+                    "Read the attached context.txt file completely—it contains the full request and context—and respond thoroughly."
+                    f"{topic_hint}"
+                )
+                attach_err = await attach_files_to_page(slot.page, [*file_list, ctx_att])
+                if attach_err is None and await self.send_chat_message(slot, short_query):
+                    return slot, None
+                print(f"[PAGE #{slot.slot_id}] Auto context.txt attach failed ({attach_err}); falling back to chunking.")
+                if not is_continuation:
+                    await self.initialize_slot(slot)
+                    slot.clear_queue()
+
+            chunks = split_query_chunks(active_query, settings.max_turn_chars)
             first_query = chunks[0]
 
             if (
-                settings.lens_direct_upload
-                and files
-                and len(files) == 1
-                and files[0].mime.startswith("image/")
+                not is_continuation
+                and settings.lens_direct_upload
+                and file_list
+                and len(file_list) == 1
+                and file_list[0].mime.startswith("image/")
                 and len(urllib.parse.urlencode({"q": first_query})) <= 7800
             ):
                 try:
-                    vsrid, new_gsid = await lens_upload_image(slot.page, files[0])
+                    vsrid, new_gsid = await lens_upload_image(slot.page, file_list[0])
                     await self.submit_via_search_url(slot, first_query, vsrid, new_gsid)
                     if len(chunks) == 1:
                         return slot, None
                 except Exception as exc:
                     print(f"[PAGE #{slot.slot_id}] Direct crupload failed ({exc}); falling back to file chooser.")
-                    if files:
-                        attach_err = await attach_files_to_page(slot.page, files)
+                    if file_list:
+                        attach_err = await attach_files_to_page(slot.page, file_list)
                         if attach_err:
                             await self.release_slot(slot)
                             return None, attach_err
@@ -410,17 +561,25 @@ class BrowserManager:
                         await self.release_slot(slot)
                         return None, "Could not locate the Google AI chat input box."
             else:
-                if files:
-                    attach_err = await attach_files_to_page(slot.page, files)
+                if file_list:
+                    attach_err = await attach_files_to_page(slot.page, file_list)
                     if attach_err:
                         await self.release_slot(slot)
                         return None, attach_err
 
                 if not await self.send_chat_message(slot, first_query):
-                    await self.initialize_slot(slot)
-                    slot.clear_queue()
-                    if files:
-                        attach_err = await attach_files_to_page(slot.page, files)
+                    if is_continuation:
+                        # Follow-up tab went stale; reset to fresh page and replay full query.
+                        slot.thread_id = thread_id
+                        await self.initialize_slot(slot)
+                        slot.clear_queue()
+                        chunks = split_query_chunks(query, settings.max_turn_chars)
+                        first_query = chunks[0]
+                    else:
+                        await self.initialize_slot(slot)
+                        slot.clear_queue()
+                    if file_list:
+                        attach_err = await attach_files_to_page(slot.page, file_list)
                         if attach_err:
                             await self.release_slot(slot)
                             return None, attach_err

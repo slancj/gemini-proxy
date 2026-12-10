@@ -155,6 +155,23 @@ def _usage(prompt: str, completion: str) -> dict:
     return {"prompt_tokens": p, "completion_tokens": c, "total_tokens": p + c}
 
 
+_NO_RESPONSE_MSG = "It looks like there's no response available for this search. Try asking something else."
+
+
+def _is_no_response_fallback(text: str) -> bool:
+    cleaned = (text or "").strip()
+    return bool(cleaned) and cleaned.startswith("It looks like there's no response available for this search")
+
+
+async def _retry_no_response_if_needed(slot) -> bool:
+    retry_q = getattr(slot, "last_submitted_query", "")
+    if not isinstance(retry_q, str) or not retry_q.strip():
+        return False
+    slot.clear_queue()
+    await asyncio.sleep(0.5)
+    return await browser_manager.send_chat_message(slot, retry_q)
+
+
 @router.get("/health")
 async def health():
     return await browser_manager.pool_status()
@@ -222,8 +239,18 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
     stream = bool(payload.get("stream", False))
     stream_opts = payload.get("stream_options") or {}
     include_usage = bool(isinstance(stream_opts, dict) and stream_opts.get("include_usage"))
+    thread_id = str(request.headers.get("x-gemini-thread-id") or payload.get("user") or "").strip() or None
+    new_thread = bool(payload.get("new_thread", False))
+    latest_prompt = messages_to_prompt([messages[-1]], json_mode=json_mode) if len(messages) > 1 else prompt
 
-    slot, err = await browser_manager.prepare_slot_and_submit(prompt, force_new=True, files=files)
+    slot, err = await browser_manager.prepare_slot_and_submit(
+        prompt,
+        force_new=(thread_id is None or new_thread),
+        files=files,
+        thread_id=thread_id,
+        new_thread=new_thread,
+        latest_query=latest_prompt,
+    )
     if err or slot is None:
         return _openai_error(err or "Failed to submit prompt.", 500, "server_error", "backend_error")
 
@@ -232,11 +259,28 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
 
     if not stream:
         final_ev = None
+        succeeded = False
         try:
-            async for ev in stream_slot_events(slot):
-                final_ev = ev
+            for attempt in range(3):
+                final_ev = None
+                async for ev in stream_slot_events(slot):
+                    final_ev = ev
+                if (
+                    attempt < 2
+                    and final_ev
+                    and final_ev.get("status") == "success"
+                    and _is_no_response_fallback(final_ev.get("full_text") or "")
+                    and await _retry_no_response_if_needed(slot)
+                ):
+                    continue
+                break
+            succeeded = bool(final_ev and final_ev.get("status") == "success")
         finally:
-            await browser_manager.release_slot(slot, reset_in_background=True)
+            await browser_manager.release_slot(
+                slot,
+                reset_in_background=not (thread_id and succeeded),
+                keep_thread=bool(thread_id and succeeded),
+            )
 
         if not final_ev or final_ev.get("status") != "success":
             return _openai_error(
@@ -281,28 +325,50 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
         sent = ""
         finish = "stop"
         errored = False
+        completed = False
         try:
             yield make_sse([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None, "logprobs": None}])
-            async for ev in stream_slot_events(slot):
-                full = ev.get("full_text") or ""
-                if len(full) > len(sent):
-                    piece = full[len(sent):]
-                    sent = full
-                    yield make_sse([{"index": 0, "delta": {"content": piece}, "finish_reason": None, "logprobs": None}])
-                if ev.get("done"):
-                    if ev.get("status") != "success":
-                        errored = True
-                        err_body = {
-                            "error": {
-                                "message": ev.get("message") or f"Response timed out after {settings.max_wait}s.",
-                                "type": "server_error",
-                                "code": "timeout",
+            for attempt in range(3):
+                retry_needed = False
+                buffered = ""
+                async for ev in stream_slot_events(slot):
+                    full = ev.get("full_text") or ""
+                    if not sent and full and _NO_RESPONSE_MSG.startswith(full.strip()):
+                        buffered = full
+                        if ev.get("done") and attempt < 2 and await _retry_no_response_if_needed(slot):
+                            retry_needed = True
+                            break
+                        if not ev.get("done"):
+                            continue
+                    if len(full) > len(sent):
+                        piece = full[len(sent):]
+                        sent = full
+                        yield make_sse([{"index": 0, "delta": {"content": piece}, "finish_reason": None, "logprobs": None}])
+                    if ev.get("done"):
+                        if ev.get("status") != "success":
+                            errored = True
+                            err_body = {
+                                "error": {
+                                    "message": ev.get("message") or f"Response timed out after {settings.max_wait}s.",
+                                    "type": "server_error",
+                                    "code": "timeout",
+                                }
                             }
-                        }
-                        yield f"data: {json.dumps(err_body)}\n\n"
-                    elif ev.get("mode") == "stream_timeout_partial":
-                        finish = "length"
-                    break
+                            yield f"data: {json.dumps(err_body)}\n\n"
+                        elif attempt < 2 and _is_no_response_fallback(full) and await _retry_no_response_if_needed(slot):
+                            sent = ""
+                            retry_needed = True
+                        else:
+                            completed = True
+                            if ev.get("mode") == "stream_timeout_partial":
+                                finish = "length"
+                        break
+                if retry_needed:
+                    continue
+                if buffered and not sent and not errored:
+                    sent = buffered
+                    yield make_sse([{"index": 0, "delta": {"content": buffered}, "finish_reason": None, "logprobs": None}])
+                break
 
             if not errored:
                 yield make_sse([{"index": 0, "delta": {}, "finish_reason": finish, "logprobs": None}])
@@ -310,7 +376,12 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                     yield make_sse([], usage=_usage(prompt, sent))
             yield "data: [DONE]\n\n"
         finally:
-            await browser_manager.release_slot(slot, reset_in_background=True)
+            keep = bool(thread_id and completed and not errored)
+            await browser_manager.release_slot(
+                slot,
+                reset_in_background=not keep,
+                keep_thread=keep,
+            )
 
     return StreamingResponse(
         event_stream(),

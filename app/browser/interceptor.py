@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import urllib.parse
 from typing import TYPE_CHECKING, AsyncIterator
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
@@ -282,8 +283,25 @@ def _normalize_math_nodes(root: LexborNode) -> None:
         ann.decompose()
 
 
+def _normalize_link_href(raw_href: str) -> str:
+    """Resolves Google redirect URLs (`/url?q=...`) and keeps valid http(s) links."""
+    href = (raw_href or "").strip()
+    if not href:
+        return ""
+    if href.startswith("/url?") or href.startswith("https://www.google.com/url?"):
+        parsed = urllib.parse.urlparse(href)
+        qs = urllib.parse.parse_qs(parsed.query)
+        target = (qs.get("q") or qs.get("url") or [""])[0].strip()
+        if target:
+            href = target
+    parsed = urllib.parse.urlparse(href)
+    if parsed.scheme in ("http", "https") and parsed.netloc:
+        return href
+    return ""
+
+
 def _collect_inline_aware_text(node: LexborNode) -> str:
-    """Extracts text preserving inline continuity while breaking on block tags."""
+    """Extracts text preserving inline continuity, links, and block breaks."""
     out: list[str] = []
 
     def _walk(cur: LexborNode) -> None:
@@ -293,6 +311,24 @@ def _collect_inline_aware_text(node: LexborNode) -> str:
             return
         if tag == "br":
             out.append("\n")
+            return
+        if tag == "a":
+            href = _normalize_link_href(cur.attributes.get("href") or "")
+            inner_buf: list[str] = []
+            child = cur.child
+            while child is not None:
+                txt = _collect_inline_aware_text(child)
+                if txt:
+                    inner_buf.append(txt)
+                child = child.next
+            label = re.sub(r"\s+", " ", "".join(inner_buf)).strip()
+            if href:
+                if not label or label == href or href in label:
+                    out.append(label or href)
+                else:
+                    out.append(f"[{label}]({href})")
+            elif label:
+                out.append(label)
             return
         if tag == "td" or tag == "th":
             child = cur.child
@@ -392,6 +428,26 @@ def _extract_node_text(root: LexborNode) -> str:
     return _clean_ws(_collect_inline_aware_text(root))
 
 
+_ECHO_NOISE_LINE_RE = re.compile(r"^(?:shared|\d+\s+files?|show\s+(?:all|less))$", re.IGNORECASE)
+_TRAILING_SHARED_RE = re.compile(r"(?:\n|^)Shared\s*\n\d+\s+files?(?:\s*\nShow\s+(?:all|less))*\s*$", re.IGNORECASE)
+
+
+def _is_echoed_prompt(candidate: str, submitted_query: str) -> bool:
+    """Returns True when extracted text is only an echo of the user's submitted prompt (plus file chrome)."""
+    cand = re.sub(r"\s+", " ", (candidate or "").strip())
+    query = re.sub(r"\s+", " ", (submitted_query or "").strip())
+    if not cand or not query:
+        return False
+    if cand in query:
+        return True
+    lines = [
+        re.sub(r"\s+", " ", ln.strip())
+        for ln in candidate.splitlines()
+        if ln.strip() and not _ECHO_NOISE_LINE_RE.match(ln.strip())
+    ]
+    return bool(lines) and all(ln in query for ln in lines)
+
+
 def extract_folif_text(raw_html: str) -> tuple[str, str]:
     """Parses accumulated `/async/folif` HTML into `(short_answer, full_response)`."""
     if not raw_html:
@@ -419,8 +475,8 @@ def extract_folif_text(raw_html: str) -> tuple[str, str]:
     if not short_answer and full_text:
         short_answer = full_text
 
-    short_answer = strip_attachment_banner(short_answer)
-    full_text = strip_attachment_banner(full_text)
+    short_answer = _TRAILING_SHARED_RE.sub("", strip_attachment_banner(short_answer)).strip()
+    full_text = _TRAILING_SHARED_RE.sub("", strip_attachment_banner(full_text)).strip()
     if is_thinking_placeholder(full_text):
         return "", ""
     return short_answer, full_text
@@ -439,14 +495,18 @@ async def _scrape_dom_fallback(page, min_turn_index: int = 0) -> tuple[str, bool
                 if (!containers.length) containers = Array.from(document.querySelectorAll("[data-subtree='aimc']"));
                 if (containers.length <= minTurnIndex) return { html: "", complete: false, stopVisible };
                 const latest = containers[containers.length - 1];
-                const target = latest.querySelector("[data-target-container-id='5']") || latest;
                 const root = latest.closest("[data-scope-id='turn'], [data-subtree='aimc']") || latest.parentElement || latest;
+                const t5 = latest.querySelector("[data-target-container-id='5']") || root.querySelector("[data-target-container-id='5']") || (minTurnIndex === 0 ? document.querySelector("[data-target-container-id='5']") : null);
                 const btns = Array.from(root.querySelectorAll(
                     "button[aria-label='Copy text'], button[aria-label='Good response'], button[aria-label='Bad response']"
                 ));
                 const enabled = btns.length > 0 && btns.every(
                     b => !b.disabled && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true"
                 );
+                // Do not fall back to the raw turn container before an assistant block or copy/feedback buttons exist,
+                // otherwise initial page loads (e.g. file uploads) scrape the echoed user prompt.
+                const target = t5 || (enabled && !stopVisible ? latest : null);
+                if (!target) return { html: "", complete: false, stopVisible };
                 return { html: target.outerHTML || "", complete: enabled && !stopVisible, stopVisible };
             }""",
             min_turn_index,
@@ -473,6 +533,9 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
     has_received_content = False
     dom_complete = False
 
+    raw_query = getattr(slot, "last_submitted_query", "")
+    last_query = raw_query if isinstance(raw_query, str) else ""
+
     while True:
         elapsed = time.monotonic() - start
         remaining = settings.max_wait - elapsed
@@ -494,6 +557,8 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
                     raw_buffer.append(chunk)
                     last_change_time = time.monotonic()
                     _, full_text = extract_folif_text("".join(raw_buffer))
+                    if full_text and _is_echoed_prompt(full_text, last_query):
+                        full_text = ""
                     if full_text and full_text != emitted_full:
                         has_received_content = True
                         delta = (
@@ -519,6 +584,8 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
 
         if not has_received_content and (time.monotonic() - start) >= 2.0 and active_streams == 0:
             dom_text, dom_complete, _ = await _scrape_dom_fallback(slot.page, slot.turn_counter)
+            if dom_text and _is_echoed_prompt(dom_text, last_query):
+                dom_text = ""
             if dom_text and dom_text != emitted_full:
                 has_received_content = True
                 delta = dom_text[len(emitted_full):] if dom_text.startswith(emitted_full) else dom_text
@@ -541,6 +608,8 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
             )
             if idle >= required_idle:
                 dom_text, dom_complete, stop_visible = await _scrape_dom_fallback(slot.page, slot.turn_counter)
+                if dom_text and _is_echoed_prompt(dom_text, last_query):
+                    dom_text = ""
                 if (
                     dom_text
                     and len(dom_text) > len(emitted_full)

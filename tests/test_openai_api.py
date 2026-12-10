@@ -178,6 +178,20 @@ def test_extract_folif_ignores_ui_chrome():
         assert full == ""
 
 
+def test_extract_folif_preserves_search_links():
+    html = """
+    <div data-target-container-id="5">
+      <div class="n6owBd awi2gc">
+        See the <a href="https://docs.python.org/3/library/asyncio.html">asyncio docs</a>
+        and <a href="/url?q=https%3A%2F%2Fgithub.com%2Ffastapi%2Ffastapi&sa=U">FastAPI repo</a>.
+      </div>
+    </div>
+    """
+    _, full = extract_folif_text(html)
+    assert "[asyncio docs](https://docs.python.org/3/library/asyncio.html)" in full
+    assert "[FastAPI repo](https://github.com/fastapi/fastapi)" in full
+
+
 def test_stream_slot_events_ignores_non_prefix_dom_overwrite(monkeypatch):
     from app.browser import interceptor as interceptor_mod
 
@@ -212,3 +226,132 @@ def test_stream_slot_events_ignores_non_prefix_dom_overwrite(monkeypatch):
     final = events[-1]
     assert final["status"] == "success"
     assert final["full_text"] == "Clean answer from folif stream."
+
+
+def test_thread_slot_reuse_and_reset(monkeypatch):
+    from app.browser.manager import BrowserManager, PageSlot
+
+    monkeypatch.setattr(settings, "max_warm_pages", 2)
+    monkeypatch.setattr(settings, "max_thread_pages", 2)
+    monkeypatch.setattr(settings, "max_thread_turns", 10)
+    monkeypatch.setattr(settings, "thread_ttl_seconds", 600.0)
+
+    mgr = BrowserManager()
+    fake_ctx = MagicMock()
+    fake_page_1 = MagicMock()
+    fake_page_1.is_closed.return_value = False
+    fake_page_1.url = "https://www.google.com/search?udm=50&q=hi"
+    fake_page_2 = MagicMock()
+    fake_page_2.is_closed.return_value = False
+    fake_page_2.url = "https://www.google.com/search?udm=50"
+    fake_ctx.new_page = AsyncMock(side_effect=[fake_page_1, fake_page_2])
+    mgr.context = fake_ctx
+
+    slot1 = PageSlot(slot_id=1, page=fake_page_1, initialized=True, turn_counter=1)
+    mgr._pool.append(slot1)
+
+    async def scenario():
+        s1, cont1 = await mgr.acquire_slot(thread_id="pi-t1")
+        assert s1 is slot1
+        assert cont1 is False
+        await mgr.release_slot(s1, keep_thread=True)
+
+        # Follow-up on the same thread reuses the pinned slot as a continuation.
+        s2, cont2 = await mgr.acquire_slot(thread_id="pi-t1")
+        assert s2 is slot1
+        assert cont2 is True
+        await mgr.release_slot(s2, keep_thread=True)
+
+        # new_thread=True clears continuation and starts fresh on the slot.
+        s3, cont3 = await mgr.acquire_slot(thread_id="pi-t1", new_thread=True)
+        assert s3 is slot1
+        assert cont3 is False
+        await mgr.release_slot(s3, keep_thread=True)
+
+        # A second distinct thread opens a second page up to max_thread_pages=2.
+        s4, cont4 = await mgr.acquire_slot(thread_id="pi-t2")
+        assert s4 is not slot1
+        assert cont4 is False
+        assert s4.thread_id == "pi-t2"
+
+    asyncio.run(scenario())
+
+
+def test_long_prompt_auto_attaches_context_txt(monkeypatch):
+    from app.attachments import lens as lens_mod
+    from app.browser import manager as manager_mod
+    from app.browser.manager import BrowserManager, PageSlot
+
+    monkeypatch.setattr(settings, "max_turn_chars", 100)
+    monkeypatch.setattr(settings, "auto_attach_long_prompt", True)
+    monkeypatch.setattr(settings, "max_attachments", 10)
+
+    mgr = BrowserManager()
+    mgr.ready_event.set()
+    fake_page = MagicMock()
+    fake_page.is_closed.return_value = False
+    fake_page.url = "https://www.google.com/search?udm=50"
+    slot = PageSlot(slot_id=1, page=fake_page, initialized=True)
+    mgr.context = MagicMock()
+    mgr._pool.append(slot)
+
+    attached = []
+
+    async def fake_attach(_page, files):
+        attached.extend(files)
+        return None
+
+    sent_msgs = []
+
+    async def fake_send(_slot, msg):
+        sent_msgs.append(msg)
+        return True
+
+    async def fake_stream(_slot):
+        yield {"status": "success", "full_text": "READY", "done": True}
+
+    monkeypatch.setattr(lens_mod, "attach_files_to_page", fake_attach)
+    monkeypatch.setattr(manager_mod, "stream_slot_events", fake_stream)
+    monkeypatch.setattr(mgr, "send_chat_message", fake_send)
+
+    long_prompt = "Question: find the bug.\n" + ("x" * 250)
+    slot_out, err = asyncio.run(mgr.prepare_slot_and_submit(long_prompt, force_new=False))
+    assert err is None
+    assert slot_out is slot
+    assert len(attached) == 1
+    assert attached[0].name == "context.txt"
+    assert attached[0].mime == "text/plain"
+    assert attached[0].data == long_prompt.encode("utf-8")
+    assert len(sent_msgs) == 1
+    assert "context.txt" in sent_msgs[0]
+
+
+def test_stream_slot_events_ignores_echoed_user_prompt(monkeypatch):
+    from app.browser import interceptor as interceptor_mod
+
+    monkeypatch.setattr(settings, "post_complete_grace", 0.05)
+    monkeypatch.setattr(settings, "stable_for", 0.1)
+    monkeypatch.setattr(settings, "max_wait", 2.8)
+
+    slot = MagicMock()
+    slot.queue = asyncio.Queue()
+    slot.turn_counter = 0
+    slot.last_submitted_query = "Read the attached context.txt file and return the token."
+
+    calls = 0
+
+    async def fake_dom_scrape(_page, min_turn_index=0):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return "Read the attached context.txt file and return the token.\nShared\n0 files", False, False
+        return "CANARY_TEXT_UPLOAD_7419", True, False
+
+    monkeypatch.setattr(interceptor_mod, "_scrape_dom_fallback", fake_dom_scrape)
+
+    async def collect():
+        return [ev async for ev in interceptor_mod.stream_slot_events(slot)]
+
+    events = asyncio.run(collect())
+    assert events[-1]["status"] == "success"
+    assert events[-1]["full_text"] == "CANARY_TEXT_UPLOAD_7419"
