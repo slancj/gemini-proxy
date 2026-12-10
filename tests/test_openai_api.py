@@ -355,3 +355,118 @@ def test_stream_slot_events_ignores_echoed_user_prompt(monkeypatch):
     events = asyncio.run(collect())
     assert events[-1]["status"] == "success"
     assert events[-1]["full_text"] == "CANARY_TEXT_UPLOAD_7419"
+
+
+def _manager_with_fake_slot(url, turn_counter=0, initialized=True):
+    from app.browser.manager import BrowserManager, PageSlot
+
+    mgr = BrowserManager()
+    mgr.ready_event.set()
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = url
+    page.goto = AsyncMock()
+    page.reload = AsyncMock()
+    slot = PageSlot(slot_id=1, page=page, initialized=initialized, turn_counter=turn_counter)
+    mgr.context = MagicMock()
+    mgr._pool.append(slot)
+    return mgr, slot, page
+
+
+def test_prepare_skips_initialize_for_clean_home_slot(monkeypatch):
+    mgr, slot, _page = _manager_with_fake_slot("https://www.google.com/search?udm=50&sei=abc123")
+
+    init_calls = []
+
+    async def fake_initialize(s):
+        init_calls.append(s)
+
+    sent = []
+
+    async def fake_send(_slot, msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(mgr, "initialize_slot", fake_initialize)
+    monkeypatch.setattr(mgr, "send_chat_message", fake_send)
+    monkeypatch.setattr(mgr, "_chat_input_visible", AsyncMock(return_value=True))
+
+    out, err = asyncio.run(mgr.prepare_slot_and_submit("hello there", force_new=True))
+    assert err is None
+    assert out is slot
+    assert init_calls == []
+    assert sent == ["hello there"]
+
+
+def test_prepare_initializes_dirty_slot(monkeypatch):
+    # turn_counter > 0 and URL carries an old query: not a clean home slot.
+    mgr, slot, _page = _manager_with_fake_slot(
+        "https://www.google.com/search?udm=50&q=old+query", turn_counter=2
+    )
+
+    init_calls = []
+
+    async def fake_initialize(s):
+        init_calls.append(s)
+
+    sent = []
+
+    async def fake_send(_slot, msg):
+        sent.append(msg)
+        return True
+
+    monkeypatch.setattr(mgr, "initialize_slot", fake_initialize)
+    monkeypatch.setattr(mgr, "send_chat_message", fake_send)
+    monkeypatch.setattr(mgr, "_chat_input_visible", AsyncMock(return_value=True))
+
+    out, err = asyncio.run(mgr.prepare_slot_and_submit("fresh question", force_new=True))
+    assert err is None
+    assert out is slot
+    assert init_calls == [slot]
+    assert sent == ["fresh question"]
+
+
+def test_initialize_slot_reload_only_as_fallback(monkeypatch):
+    from app.browser.manager import BrowserManager, PageSlot
+
+    mgr = BrowserManager()
+    monkeypatch.setattr(mgr, "_select_target_model", AsyncMock(return_value=None))
+
+    # Input appears on first load: no reload.
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://www.google.com/search?udm=50&sei=abc123"
+    page.goto = AsyncMock()
+    page.reload = AsyncMock()
+    slot = PageSlot(slot_id=1, page=page)
+    monkeypatch.setattr(mgr, "_chat_input_visible", AsyncMock(return_value=True))
+    asyncio.run(mgr.initialize_slot(slot))
+    assert page.goto.await_count == 1
+    assert page.reload.await_count == 0
+    assert slot.initialized is True
+    assert slot.turn_counter == 0
+
+    # Input missing on first load: reload once, then proceed.
+    page2 = MagicMock()
+    page2.is_closed.return_value = False
+    page2.url = "https://www.google.com/search?udm=50&sei=abc123"
+    page2.goto = AsyncMock()
+    page2.reload = AsyncMock()
+    slot2 = PageSlot(slot_id=2, page=page2)
+    monkeypatch.setattr(mgr, "_chat_input_visible", AsyncMock(side_effect=[False, True]))
+    asyncio.run(mgr.initialize_slot(slot2))
+    assert page2.goto.await_count == 1
+    assert page2.reload.await_count == 1
+    assert slot2.initialized is True
+
+
+def test_chat_input_visible_polls_until_visible():
+    from app.browser.manager import BrowserManager
+
+    mgr = BrowserManager()
+    page = MagicMock()
+    page.evaluate = AsyncMock(side_effect=[False, True])
+    assert asyncio.run(mgr._chat_input_visible(page, timeout_ms=2000)) is True
+
+    page.evaluate = AsyncMock(return_value=False)
+    assert asyncio.run(mgr._chat_input_visible(page, timeout_ms=50)) is False

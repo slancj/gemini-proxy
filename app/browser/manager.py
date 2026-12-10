@@ -16,6 +16,22 @@ from patchright.async_api import BrowserContext, Page, Playwright, async_playwri
 from app.browser.interceptor import INTERCEPTOR_JS, SEND_CHAT_MESSAGE_JS, stream_slot_events
 from app.config import settings
 
+# Mirrors findInputBox() in SEND_CHAT_MESSAGE_JS: any visible match counts
+# (the send path filters to visible elements before taking the last one;
+# a naive locator.last can be a hidden element and never become visible).
+CHAT_INPUT_VISIBLE_JS = """
+() => {
+    const isVisible = (el) => {
+        if (!el || !el.isConnected) return false;
+        const rect = el.getBoundingClientRect();
+        return rect.width > 10 && rect.height > 10 && el.offsetParent !== null;
+    };
+    return Array.from(document.querySelectorAll(
+        ".ITIRGe, textarea, [role='textbox'], div[contenteditable='true']"
+    )).some(isVisible);
+}
+"""
+
 
 def split_query_chunks(query: str, max_chars: int) -> list[str]:
     """Splits prompts exceeding `max_chars` into multi-turn chunks under Google's 8 KiB URL/input cap."""
@@ -260,12 +276,54 @@ class BrowserManager:
         except Exception as exc:
             print(f"[MODEL] Could not select model '{model_name}': {exc}")
 
+    @staticmethod
+    def _is_ai_home_url(url: str) -> bool:
+        """True if `url` is the AI Mode home page (udm=50, no query `q`)."""
+        if not url or "google.com/search" not in url:
+            return False
+        try:
+            qs = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+        except Exception:
+            return False
+        return qs.get("udm") == ["50"] and not qs.get("q")
+
+    async def _chat_input_visible(self, page: Page, timeout_ms: int = 3000) -> bool:
+        """Polls until any visible chat input box appears or `timeout_ms` elapses."""
+        deadline = time.monotonic() + timeout_ms / 1000
+        while True:
+            try:
+                if await page.evaluate(CHAT_INPUT_VISIBLE_JS):
+                    return True
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                return False
+            await asyncio.sleep(0.2)
+
+    async def _is_clean_home_slot(self, slot: PageSlot) -> bool:
+        """True if the slot is already freshly initialized at the AI Mode home
+        page with a visible input box, so re-initializing would be a no-op reset."""
+        try:
+            if slot.page.is_closed() or not slot.initialized or slot.turn_counter != 0:
+                return False
+            if not self._is_ai_home_url(slot.page.url or ""):
+                return False
+            return await self._chat_input_visible(slot.page, timeout_ms=2000)
+        except Exception:
+            return False
+
     async def initialize_slot(self, slot: PageSlot) -> None:
-        """Navigates a slot to Google AI Mode and selects the configured model."""
+        """Navigates a slot to Google AI Mode and selects the configured model.
+
+        Reloads only as a fallback: if the first load lands off the AI Mode
+        home page or the chat input never appears, reload once and re-wait.
+        """
+        print(f"[PAGE #{slot.slot_id}] initialize: goto AI Mode home")
         await slot.page.goto(settings.google_ai_home_url, wait_until="domcontentloaded")
-        await asyncio.sleep(0.5)
-        await slot.page.reload(wait_until="domcontentloaded")
-        await asyncio.sleep(1.2)
+        if not self._is_ai_home_url(slot.page.url or "") or not await self._chat_input_visible(slot.page, timeout_ms=3000):
+            print(f"[PAGE #{slot.slot_id}] initialize: no visible input or redirected (url={slot.page.url}), reloading")
+            await slot.page.reload(wait_until="domcontentloaded")
+            await self._chat_input_visible(slot.page, timeout_ms=3000)
         await self._select_target_model(slot.page, settings.target_model_name)
         slot.turn_counter = 0
         slot.initialized = True
@@ -508,8 +566,9 @@ class BrowserManager:
 
         try:
             current_url = slot.page.url or ""
-            if not is_continuation and (force_new or not slot.initialized or "google.com/search" not in current_url):
-                await self.initialize_slot(slot)
+            if not is_continuation and not await self._is_clean_home_slot(slot):
+                if force_new or not slot.initialized or "google.com/search" not in current_url:
+                    await self.initialize_slot(slot)
 
             slot.clear_queue()
 
