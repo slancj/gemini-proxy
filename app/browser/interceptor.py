@@ -543,7 +543,7 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
             break
 
         grace = settings.post_complete_grace if (stream_completed_once or dom_complete) else settings.stable_for
-        wait_timeout = min(remaining, grace if (has_received_content and active_streams == 0) else 0.5)
+        wait_timeout = min(remaining, grace if (has_received_content and active_streams == 0) else 0.15)
 
         try:
             event = await asyncio.wait_for(slot.queue.get(), timeout=max(0.05, wait_timeout))
