@@ -358,6 +358,34 @@ def test_stream_slot_events_ignores_echoed_user_prompt(monkeypatch):
     assert events[-1]["full_text"] == "CANARY_TEXT_UPLOAD_7419"
 
 
+def test_stream_slot_events_allows_short_answer_substring_of_prompt(monkeypatch):
+    from app.browser import interceptor as interceptor_mod
+
+    monkeypatch.setattr(settings, "post_complete_grace", 0.05)
+    monkeypatch.setattr(settings, "stable_for", 0.1)
+    monkeypatch.setattr(settings, "max_wait", 2.0)
+
+    slot = MagicMock()
+    slot.queue = asyncio.Queue()
+    slot.turn_counter = 0
+    slot.last_submitted_query = "Say pong. Nothing else."
+    slot.queue.put_nowait({"type": "start"})
+    slot.queue.put_nowait({"type": "chunk", "chunk": "<div data-target-container-id='5'><p>pong</p></div>"})
+    slot.queue.put_nowait({"type": "end"})
+
+    async def fake_dom_scrape(_page, min_turn_index=0):
+        return "pong", True, False
+
+    monkeypatch.setattr(interceptor_mod, "_scrape_dom_fallback", fake_dom_scrape)
+
+    async def collect():
+        return [ev async for ev in interceptor_mod.stream_slot_events(slot)]
+
+    events = asyncio.run(collect())
+    assert events[-1]["status"] == "success"
+    assert events[-1]["full_text"] == "pong"
+
+
 def _manager_with_fake_slot(url, turn_counter=0, initialized=True):
     from app.browser.manager import BrowserManager, PageSlot
 

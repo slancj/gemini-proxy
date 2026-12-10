@@ -439,18 +439,20 @@ _TRAILING_SHARED_RE = re.compile(r"(?:\n|^)Shared\s*\n\d+\s+files?(?:\s*\nShow\s
 
 def _is_echoed_prompt(candidate: str, submitted_query: str) -> bool:
     """Returns True when extracted text is only an echo of the user's submitted prompt (plus file chrome)."""
-    cand = re.sub(r"\s+", " ", (candidate or "").strip())
+    lines = [
+        re.sub(r"\s+", " ", ln.strip())
+        for ln in (candidate or "").splitlines()
+        if ln.strip() and not _ECHO_NOISE_LINE_RE.match(ln.strip())
+    ]
+    cand = " ".join(lines).strip()
     query = re.sub(r"\s+", " ", (submitted_query or "").strip())
     if not cand or not query:
         return False
-    if cand in query:
+    if cand == query:
         return True
-    lines = [
-        re.sub(r"\s+", " ", ln.strip())
-        for ln in candidate.splitlines()
-        if ln.strip() and not _ECHO_NOISE_LINE_RE.match(ln.strip())
-    ]
-    return bool(lines) and all(ln in query for ln in lines)
+    # Only treat a prefix as an echo when it's substantial (e.g. truncated long prompt),
+    # never a short answer like "pong" that happens to appear inside "Say pong. Nothing else.".
+    return len(cand) >= 40 and len(cand) >= len(query) * 0.8 and query.startswith(cand)
 
 
 def extract_folif_text(raw_html: str) -> tuple[str, str]:
@@ -663,6 +665,24 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
             "done": True,
         }
     else:
+        diag: dict | str = {}
+        try:
+            diag = await slot.page.evaluate(
+                """() => ({
+                    title: document.title,
+                    turns: document.querySelectorAll("[data-scope-id='turn']").length,
+                    aimc: document.querySelectorAll("[data-subtree='aimc']").length,
+                    mainCol: document.querySelectorAll("[data-container-id='main-col']").length,
+                    t5: document.querySelectorAll("[data-target-container-id='5']").length,
+                    body: (document.body?.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 200),
+                })"""
+            )
+        except Exception as exc:
+            diag = f"eval_error: {exc}"
+        print(
+            f"[STREAM #{slot.slot_id}] Timeout after {settings.max_wait}s: "
+            f"url={slot.page.url!r} folif_chunks={len(raw_buffer)} diag={diag}"
+        )
         yield {
             "status": "not_found",
             "message": f"Response timed out after {settings.max_wait}s.",

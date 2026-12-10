@@ -557,11 +557,15 @@ class BrowserManager:
             return False
         if res.get("sent"):
             return bool(res.get("ok"))
+        print(f"[PAGE #{slot.slot_id}] send_chat_message unconfirmed: {res}")
         try:
             await slot.page.keyboard.press("Enter")
         except Exception:
             pass
-        return await self._wait_for_input_cleared(slot.page, message)
+        cleared = await self._wait_for_input_cleared(slot.page, message)
+        if not cleared:
+            print(f"[PAGE #{slot.slot_id}] send_chat_message failed: input box did not clear after Enter")
+        return cleared
 
     async def submit_via_search_url(
         self, slot: PageSlot, query: str, vsrid: str, gsessionid: str
@@ -596,12 +600,13 @@ class BrowserManager:
         from app.attachments.lens import attach_files_to_page, lens_upload_image
         from app.attachments.loader import Attachment
 
-        await asyncio.wait_for(self.ready_event.wait(), timeout=60.0)
-        slot, is_continuation = await self.acquire_slot(thread_id=thread_id, new_thread=new_thread)
-        active_query = (latest_query or query) if is_continuation else query
-        file_list = list(files or [])
-
+        slot: PageSlot | None = None
         try:
+            await asyncio.wait_for(self.ready_event.wait(), timeout=60.0)
+            slot, is_continuation = await self.acquire_slot(thread_id=thread_id, new_thread=new_thread)
+            active_query = (latest_query or query) if is_continuation else query
+            file_list = list(files or [])
+
             current_url = slot.page.url or ""
             if not is_continuation and not await self._is_clean_home_slot(slot):
                 if force_new or not slot.initialized or "google.com/search" not in current_url:
@@ -699,7 +704,8 @@ class BrowserManager:
 
             return slot, None
         except Exception as exc:
-            await self.release_slot(slot)
+            if slot is not None:
+                await self.release_slot(slot)
             return None, str(exc)
 
 
