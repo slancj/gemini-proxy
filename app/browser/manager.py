@@ -102,6 +102,7 @@ class PageSlot:
     thread_id: str | None = None
     last_used_at: float = field(default_factory=time.monotonic)
     last_submitted_query: str = ""
+    last_send_error: str | None = None
 
     def clear_queue(self) -> None:
         while not self.queue.empty():
@@ -342,6 +343,7 @@ class BrowserManager:
             await slot.page.reload(wait_until="domcontentloaded")
             await self._chat_input_visible(slot.page, timeout_ms=3000)
         await self._select_target_model(slot.page, settings.target_model_name)
+        await asyncio.sleep(0.5)
         slot.turn_counter = 0
         slot.initialized = True
 
@@ -550,22 +552,33 @@ class BrowserManager:
         a real Enter key and re-check the box value before returning.
         """
         slot.last_submitted_query = message
+        slot.last_send_error = None
         try:
             res = await slot.page.evaluate(SEND_CHAT_MESSAGE_JS, message) or {}
         except Exception as exc:
             print(f"[PAGE #{slot.slot_id}] Submit failed: {exc}")
+            slot.last_send_error = f"Chat submit evaluation failed: {exc}"
             return False
         if res.get("sent"):
             return bool(res.get("ok"))
+        reason = res.get("reason")
+        if reason in ("no_input_box", "lost_input_box"):
+            print(f"[PAGE #{slot.slot_id}] send_chat_message failed: {reason}")
+            slot.last_send_error = "Could not locate the Google AI chat input box."
+            return False
         print(f"[PAGE #{slot.slot_id}] send_chat_message unconfirmed: {res}")
-        try:
-            await slot.page.keyboard.press("Enter")
-        except Exception:
-            pass
-        cleared = await self._wait_for_input_cleared(slot.page, message)
-        if not cleared:
-            print(f"[PAGE #{slot.slot_id}] send_chat_message failed: input box did not clear after Enter")
-        return cleared
+        for attempt in range(2):
+            if attempt > 0:
+                await asyncio.sleep(0.5)
+            try:
+                await slot.page.keyboard.press("Enter")
+            except Exception:
+                pass
+            if await self._wait_for_input_cleared(slot.page, message, timeout_ms=1500 if attempt == 0 else 2000):
+                return True
+        print(f"[PAGE #{slot.slot_id}] send_chat_message failed: input box did not clear after Enter")
+        slot.last_send_error = "Google AI chat input box did not submit after Enter."
+        return False
 
     async def submit_via_search_url(
         self, slot: PageSlot, query: str, vsrid: str, gsessionid: str
@@ -659,8 +672,9 @@ class BrowserManager:
                             await self.release_slot(slot)
                             return None, attach_err
                     if not await self.send_chat_message(slot, first_query):
+                        err_msg = slot.last_send_error or "Could not locate the Google AI chat input box."
                         await self.release_slot(slot)
-                        return None, "Could not locate the Google AI chat input box."
+                        return None, err_msg
             else:
                 if file_list:
                     attach_err = await attach_files_to_page(slot.page, file_list)
@@ -685,8 +699,9 @@ class BrowserManager:
                             await self.release_slot(slot)
                             return None, attach_err
                     if not await self.send_chat_message(slot, first_query):
+                        err_msg = slot.last_send_error or "Could not locate the Google AI chat input box."
                         await self.release_slot(slot)
-                        return None, "Could not locate the Google AI chat input box."
+                        return None, err_msg
 
             for chunk in chunks[1:]:
                 last_ev = None

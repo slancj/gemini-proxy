@@ -554,3 +554,15 @@ def test_send_chat_message_verifies_submission():
     slot3 = PageSlot(slot_id=3, page=page3)
     mgr3._wait_for_input_cleared = AsyncMock(return_value=False)
     assert asyncio.run(mgr3.send_chat_message(slot3, "hello")) is False
+    assert slot3.last_send_error == "Google AI chat input box did not submit after Enter."
+    assert page3.keyboard.press.await_count == 2
+
+    # Missing input box: fails immediately without pressing Enter.
+    mgr4 = BrowserManager()
+    page4 = MagicMock()
+    page4.evaluate = AsyncMock(return_value={"ok": False, "reason": "no_input_box"})
+    page4.keyboard.press = AsyncMock()
+    slot4 = PageSlot(slot_id=4, page=page4)
+    assert asyncio.run(mgr4.send_chat_message(slot4, "hello")) is False
+    assert slot4.last_send_error == "Could not locate the Google AI chat input box."
+    page4.keyboard.press.assert_not_awaited()
