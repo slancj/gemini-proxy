@@ -528,9 +528,16 @@ class BrowserManager:
             "slots": slots,
         }
 
-    async def _wait_for_input_cleared(self, page: Page, submitted: str, timeout_ms: int = 3000) -> bool:
+    async def _wait_for_input_cleared(
+        self, page: Page, submitted: str, timeout_ms: int = 3000, before_url: str | None = None
+    ) -> bool:
         """Polls until the chat box no longer holds `submitted` (i.e. the
-        composer cleared after a send) or `timeout_ms` elapses."""
+        composer cleared after a send) or `timeout_ms` elapses.
+
+        A navigation mid-submit tears down the execution context and makes
+        `evaluate` raise; if the URL changed we treat that as a successful send
+        instead of a failure (the answer page is already loading).
+        """
         target = (submitted or "").strip()
         deadline = time.monotonic() + timeout_ms / 1000
         while True:
@@ -539,10 +546,65 @@ class BrowserManager:
                 if value != target:
                     return True
             except Exception:
-                pass
+                if before_url is not None and (page.url or "") != before_url:
+                    return True
             if time.monotonic() >= deadline:
                 return False
             await asyncio.sleep(0.2)
+
+    BLOCK_PAGE_JS = """
+    () => {
+        const text = document.body ? document.body.innerText.slice(0, 3000) : "";
+        return {
+            text,
+            captcha: !!document.querySelector(
+                "iframe[src*='recaptcha'], iframe[src*='captcha'], form#captcha-form, textarea#g-recaptcha-response"
+            ),
+            url: location.href,
+        };
+    }
+    """
+
+    async def _describe_send_block(self, page: Page) -> str | None:
+        """Returns a human-readable reason when the page is blocked (CAPTCHA/consent)."""
+        try:
+            info = await page.evaluate(self.BLOCK_PAGE_JS) or {}
+        except Exception:
+            return None
+        text = (info.get("text") or "").lower()
+        url = info.get("url") or ""
+        if info.get("captcha") or "unusual traffic" in text:
+            print(f"[SEND] Blocked by CAPTCHA/unusual-traffic page: {url}")
+            return "Google is showing a CAPTCHA/unusual-traffic challenge; the query was not submitted."
+        if "before you continue" in text or "consent.google.com" in url:
+            print(f"[SEND] Blocked by consent page: {url}")
+            return "Google is showing a consent page; accept it once in the browser profile."
+        return None
+
+    async def _retype_with_keyboard(self, page: Page, message: str) -> bool:
+        """Fallback for an unhydrated composer: clear and retype with real key events.
+
+        Real keystrokes always update React state, unlike DOM-level insertion.
+        """
+        if len(message) > 1200:
+            return False
+        try:
+            box = (
+                page.locator(".ITIRGe, textarea, [role='textbox'], div[contenteditable='true']")
+                .filter(visible=True)
+                .last
+            )
+            if await box.count() == 0:
+                return False
+            await box.click(timeout=2000)
+            await page.keyboard.press("ControlOrMeta+A")
+            await page.keyboard.press("Backspace")
+            await page.keyboard.type(message, delay=5)
+            await page.keyboard.press("Enter")
+            return await self._wait_for_input_cleared(page, message, timeout_ms=3000)
+        except Exception as exc:
+            print(f"[SEND] Keyboard retype fallback failed: {exc}")
+            return False
 
     async def send_chat_message(self, slot: PageSlot, message: str) -> bool:
         """Types and submits a prompt into the Google AI search input box.
@@ -553,6 +615,7 @@ class BrowserManager:
         """
         slot.last_submitted_query = message
         slot.last_send_error = None
+        before_url = slot.page.url or ""
         try:
             res = await slot.page.evaluate(SEND_CHAT_MESSAGE_JS, message) or {}
         except Exception as exc:
@@ -562,9 +625,23 @@ class BrowserManager:
         if res.get("sent"):
             return bool(res.get("ok"))
         reason = res.get("reason")
+        if reason == "send_button_disabled":
+            # Composer visible but React never registered the text; real key
+            # events are the reliable way to hydrate it.
+            print(f"[PAGE #{slot.slot_id}] send_chat_message: composer not hydrated, retyping via keyboard")
+            if await self._retype_with_keyboard(slot.page, message):
+                return True
+        if reason == "input_disabled":
+            slot.last_send_error = await self._describe_send_block(slot.page) or (
+                "Google AI chat input box is disabled (sign-in or consent may be required)."
+            )
+            print(f"[PAGE #{slot.slot_id}] send_chat_message failed: input_disabled url={res.get('url')}")
+            return False
         if reason in ("no_input_box", "lost_input_box"):
             print(f"[PAGE #{slot.slot_id}] send_chat_message failed: {reason}")
-            slot.last_send_error = "Could not locate the Google AI chat input box."
+            slot.last_send_error = await self._describe_send_block(slot.page) or (
+                "Could not locate the Google AI chat input box."
+            )
             return False
         print(f"[PAGE #{slot.slot_id}] send_chat_message unconfirmed: {res}")
         for attempt in range(2):
@@ -574,10 +651,14 @@ class BrowserManager:
                 await slot.page.keyboard.press("Enter")
             except Exception:
                 pass
-            if await self._wait_for_input_cleared(slot.page, message, timeout_ms=1500 if attempt == 0 else 2000):
+            if await self._wait_for_input_cleared(
+                slot.page, message, timeout_ms=1500 if attempt == 0 else 2000, before_url=before_url
+            ):
                 return True
         print(f"[PAGE #{slot.slot_id}] send_chat_message failed: input box did not clear after Enter")
-        slot.last_send_error = "Google AI chat input box did not submit after Enter."
+        slot.last_send_error = await self._describe_send_block(slot.page) or (
+            "Google AI chat input box did not submit after Enter."
+        )
         return False
 
     async def submit_via_search_url(

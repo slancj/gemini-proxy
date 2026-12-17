@@ -262,26 +262,60 @@ async def attach_files_to_page(page: Page, files: list[Attachment]) -> str | Non
                         await asyncio.sleep(0.2)
                         break
 
-                add_items = page.locator("button[aria-label='Add files'], [role='menuitem'][aria-label='Add files']")
-                visible_add = await _find_visible(add_items)
-                if visible_add is None:
-                    plus_btns = page.locator("button[aria-label*='dd files,'], [aria-label*='dd files,']")
+                add_items = page.locator(
+                    "button[aria-label='Add files'], [role='menuitem'][aria-label='Add files'], [role='menuitem']:has-text('Add files')"
+                )
+                plus_btns = page.locator("button[aria-label*='dd files,'], [aria-label*='dd files,']")
+
+                async def _is_expanded(btn) -> bool:
+                    try:
+                        return (await btn.get_attribute("aria-expanded")) == "true"
+                    except Exception:
+                        return False
+
+                async def _open_add_files_menu() -> object | None:
+                    """Opens the plus menu and returns a visible 'Add files' item.
+
+                    Never re-clicks the plus button while the menu reports
+                    expanded=true (that would toggle it closed and was a source
+                    of intermittent attach failures).
+                    """
                     for attempt in range(3):
-                        vis_btn = await _find_visible(plus_btns)
-                        if vis_btn is not None:
-                            if await vis_btn.get_attribute("aria-expanded") == "true":
+                        btn = await _find_visible(plus_btns)
+                        if btn is not None:
+                            if await _is_expanded(btn):
+                                item = await _find_visible(add_items)
+                                if item is not None:
+                                    return item
                                 await page.mouse.click(600, 10)
-                                await asyncio.sleep(0.3)
-                            await vis_btn.click(timeout=5000)
-                            for _ in range(15):
-                                visible_add = await _find_visible(add_items)
-                                if visible_add is not None:
-                                    break
-                                await asyncio.sleep(0.2)
-                        if visible_add is not None:
-                            break
+                                await asyncio.sleep(0.4)
+                                btn = await _find_visible(plus_btns)
+                            if btn is not None:
+                                try:
+                                    await btn.click(timeout=5000)
+                                except Exception:
+                                    pass
+                                # The menu can take a few seconds to render.
+                                for _ in range(25):
+                                    item = await _find_visible(add_items)
+                                    if item is not None:
+                                        return item
+                                    await asyncio.sleep(0.2)
                         if attempt < 2:
-                            await asyncio.sleep(0.6)
+                            await asyncio.sleep(0.8)
+                    return None
+
+                visible_add = await _open_add_files_menu()
+                if visible_add is None:
+                    # Stale page state can leave the menu inert; a reload
+                    # reinitializes the composer handlers. Nothing has been
+                    # typed yet at this point, so it is safe.
+                    try:
+                        await page.reload(wait_until="domcontentloaded")
+                        await asyncio.sleep(0.8)
+                    except Exception:
+                        pass
+                    visible_add = await _open_add_files_menu()
 
                 if visible_add is None:
                     visible_labels = await page.evaluate(

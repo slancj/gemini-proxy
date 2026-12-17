@@ -185,6 +185,44 @@ async (message) => {
             return !b || boxValue(b) !== message.trim();
         };
 
+        const rawBox = findInputBox();
+        if (rawBox && (rawBox.disabled || rawBox.readOnly || rawBox.getAttribute("aria-disabled") === "true")) {
+            return { ok: false, reason: "input_disabled", sent: false, url: location.href };
+        }
+
+        // Hydration gate: the send button only becomes enabled once React has
+        // processed the input events above. Pressing Enter before that is a
+        // no-op and the box never clears (the classic intermittent failure).
+        const rawSendButton = () => {
+            const btns = Array.from(document.querySelectorAll(
+                ".uMMzHc.OEueve, button[aria-label*='Send'], button[aria-label*='Submit']"
+            )).filter(el => el && el.isConnected && el.offsetParent !== null);
+            return btns.length ? btns[btns.length - 1] : null;
+        };
+        const waitSendReady = async (ms) => {
+            const deadline = Date.now() + ms;
+            while (Date.now() < deadline) {
+                const btn = rawSendButton();
+                if (!btn) return true;  // Enter-only UI variant: nothing to wait for.
+                if (!btn.disabled) return true;
+                await sleep(120);
+            }
+            const btn = rawSendButton();
+            return !btn || !btn.disabled;
+        };
+
+        if (!await waitSendReady(1500)) {
+            // Re-dispatch input in case the first events fired before hydration.
+            const b = findInputBox();
+            if (b) {
+                b.dispatchEvent(new InputEvent("input", { bubbles: true, data: message, inputType: "insertText" }));
+                b.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            if (!await waitSendReady(1500)) {
+                return { ok: false, reason: "send_button_disabled", sent: false, url: location.href };
+            }
+        }
+
         const sendBtn = findSendButton();
         if (sendBtn) {
             sendBtn.click();
@@ -206,7 +244,13 @@ async (message) => {
             await sleep(150);
             if (isCleared()) return { ok: true, needsEnterKey: true, sent: true };
         }
-        return { ok: false, reason: "send_not_confirmed", needsEnterKey: true };
+        return {
+            ok: false,
+            reason: "send_not_confirmed",
+            needsEnterKey: true,
+            url: location.href,
+            boxValue: boxValue(findInputBox()),
+        };
     } catch (err) {
         return { ok: false, error: err.toString() };
     }

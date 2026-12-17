@@ -566,3 +566,51 @@ def test_send_chat_message_verifies_submission():
     assert asyncio.run(mgr4.send_chat_message(slot4, "hello")) is False
     assert slot4.last_send_error == "Could not locate the Google AI chat input box."
     page4.keyboard.press.assert_not_awaited()
+
+
+def test_send_chat_message_hydration_fallback_and_navigation():
+    from app.browser.manager import BrowserManager, PageSlot
+
+    # Unhydrated composer: real-keyboard retype fallback is attempted.
+    mgr = BrowserManager()
+    page = MagicMock()
+    page.evaluate = AsyncMock(return_value={"ok": False, "reason": "send_button_disabled", "sent": False})
+    page.keyboard.press = AsyncMock()
+    slot = PageSlot(slot_id=1, page=page)
+    mgr._retype_with_keyboard = AsyncMock(return_value=True)
+    assert asyncio.run(mgr.send_chat_message(slot, "hello")) is True
+    mgr._retype_with_keyboard.assert_awaited_once_with(page, "hello")
+
+
+def test_wait_for_input_cleared_treats_navigation_as_sent():
+    from app.browser.manager import BrowserManager
+
+    mgr = BrowserManager()
+    page = MagicMock()
+    page.evaluate = AsyncMock(side_effect=Exception("Execution context was destroyed"))
+    page.url = "https://www.google.com/search?q=hello&udm=50"
+
+    # URL changed mid-submit -> the query went through.
+    assert asyncio.run(
+        mgr._wait_for_input_cleared(page, "hello", timeout_ms=50, before_url="https://www.google.com/search?udm=50")
+    ) is True
+    # Same URL and still raising -> genuine failure.
+    assert asyncio.run(mgr._wait_for_input_cleared(page, "hello", timeout_ms=50, before_url=page.url)) is False
+
+
+def test_send_chat_message_surfaces_block_page_reason():
+    from app.browser.manager import BrowserManager, PageSlot
+
+    mgr = BrowserManager()
+    page = MagicMock()
+    page.evaluate = AsyncMock(
+        side_effect=[
+            {"ok": False, "reason": "no_input_box"},
+            {"text": "Our systems have detected unusual traffic", "captcha": True, "url": "https://www.google.com/sorry"},
+        ]
+    )
+    page.keyboard.press = AsyncMock()
+    slot = PageSlot(slot_id=1, page=page)
+    assert asyncio.run(mgr.send_chat_message(slot, "hello")) is False
+    assert "CAPTCHA" in slot.last_send_error
+    page.keyboard.press.assert_not_awaited()
