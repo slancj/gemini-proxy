@@ -581,6 +581,18 @@ def test_send_chat_message_hydration_fallback_and_navigation():
     assert asyncio.run(mgr.send_chat_message(slot, "hello")) is True
     mgr._retype_with_keyboard.assert_awaited_once_with(page, "hello")
 
+    # Unconfirmed Enter fallback: also falls back to real-keyboard retype when Enter fails.
+    mgr2 = BrowserManager()
+    page2 = MagicMock()
+    page2.evaluate = AsyncMock(return_value={"ok": False, "reason": "send_not_confirmed", "needsEnterKey": True})
+    page2.keyboard.press = AsyncMock()
+    slot2 = PageSlot(slot_id=2, page=page2)
+    mgr2._wait_for_input_cleared = AsyncMock(return_value=False)
+    mgr2._retype_with_keyboard = AsyncMock(return_value=True)
+    assert asyncio.run(mgr2.send_chat_message(slot2, "hello")) is True
+    assert page2.keyboard.press.await_count == 2
+    mgr2._retype_with_keyboard.assert_awaited_once_with(page2, "hello")
+
 
 def test_wait_for_input_cleared_treats_navigation_as_sent():
     from app.browser.manager import BrowserManager

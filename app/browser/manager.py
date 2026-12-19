@@ -655,6 +655,9 @@ class BrowserManager:
                 slot.page, message, timeout_ms=1500 if attempt == 0 else 2000, before_url=before_url
             ):
                 return True
+        print(f"[PAGE #{slot.slot_id}] send_chat_message: Enter did not clear box, retyping via keyboard")
+        if await self._retype_with_keyboard(slot.page, message):
+            return True
         print(f"[PAGE #{slot.slot_id}] send_chat_message failed: input box did not clear after Enter")
         slot.last_send_error = await self._describe_send_block(slot.page) or (
             "Google AI chat input box did not submit after Enter."
