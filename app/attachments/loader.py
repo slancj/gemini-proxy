@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import base64
+import http.client
 import ipaddress
 import mimetypes
 import os
 import re
 import socket
-import urllib.error
+import ssl
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass
 
 from app.config import settings
@@ -48,41 +48,78 @@ def decode_data_uri(uri: str) -> tuple[bytes, str]:
     return urllib.parse.unquote_to_bytes(match.group(3)), mime
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """Connects to a pre-validated IP while keeping TLS SNI and cert verification on `server_hostname`."""
+
+    def __init__(self, target_ip: str, server_hostname: str, port: int, timeout: float = 20.0) -> None:
+        super().__init__(server_hostname, port=port, timeout=timeout, context=ssl.create_default_context())
+        self._target_ip = target_ip
+        self._server_hostname = server_hostname
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._target_ip, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._server_hostname)
+
+
+def _resolve_global_ip(hostname: str, port: int) -> str:
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise ValueError(f"Could not resolve attachment host: {hostname}") from exc
+    if not infos:
+        raise ValueError(f"Could not resolve attachment host: {hostname}")
+    chosen_ip: str | None = None
+    for info in infos:
+        raw_ip = info[4][0]
+        ip = ipaddress.ip_address(raw_ip)
+        check_ip = getattr(ip, "ipv4_mapped", None) or ip
+        if not check_ip.is_global:
+            raise ValueError("Attachment URLs pointing at private or local addresses are not allowed.")
+        if chosen_ip is None:
+            chosen_ip = raw_ip
+    assert chosen_ip is not None
+    return chosen_ip
 
 
 def fetch_remote_attachment(url: str) -> tuple[bytes, str]:
-    """Downloads an http(s) attachment while blocking private/loopback targets and redirects."""
+    """Downloads an http(s) attachment using a single pinned global IP (no DNS rebinding or redirects)."""
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"Unsupported attachment URL: {url[:80]}")
 
-    try:
-        infos = socket.getaddrinfo(
-            parsed.hostname,
-            parsed.port or (443 if parsed.scheme == "https" else 80),
-        )
-    except socket.gaierror as exc:
-        raise ValueError(f"Could not resolve attachment host: {parsed.hostname}") from exc
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    target_ip = _resolve_global_ip(parsed.hostname, port)
 
-    for info in infos:
-        ip = ipaddress.ip_address(info[4][0])
-        check_ip = getattr(ip, "ipv4_mapped", None) or ip
-        if not check_ip.is_global:
-            raise ValueError("Attachment URLs pointing at private or local addresses are not allowed.")
+    default_port = 443 if parsed.scheme == "https" else 80
+    host_header = parsed.hostname if ":" not in parsed.hostname else f"[{parsed.hostname}]"
+    if port != default_port:
+        host_header = f"{host_header}:{port}"
+    path = urllib.parse.urlunparse(("", "", parsed.path or "/", parsed.params, parsed.query, ""))
 
-    opener = urllib.request.build_opener(_NoRedirect)
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    conn: http.client.HTTPConnection | None = None
     try:
-        with opener.open(req, timeout=20) as resp:
-            data = resp.read(settings.max_attachment_bytes + 1)
-            mime = resp.headers.get_content_type()
-    except urllib.error.HTTPError as exc:
-        raise ValueError(f"Failed to download attachment ({exc.code}): {url[:80]}") from exc
+        if parsed.scheme == "https":
+            conn = _PinnedHTTPSConnection(target_ip, parsed.hostname, port, timeout=20.0)
+        else:
+            conn = http.client.HTTPConnection(target_ip, port=port, timeout=20.0)
+        conn.request("GET", path, headers={"Host": host_header, "User-Agent": "Mozilla/5.0", "Connection": "close"})
+        resp = conn.getresponse()
+        if 300 <= resp.status < 400:
+            raise ValueError(f"Redirects are not allowed for attachment URLs ({resp.status}).")
+        if resp.status >= 400:
+            raise ValueError(f"Failed to download attachment ({resp.status}): {url[:80]}")
+        data = resp.read(settings.max_attachment_bytes + 1)
+        mime = resp.headers.get_content_type()
+    except ValueError:
+        raise
     except Exception as exc:
         raise ValueError(f"Failed to download attachment: {exc}") from exc
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     return data, mime
 

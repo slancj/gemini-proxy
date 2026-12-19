@@ -30,7 +30,10 @@ INTERCEPTOR_JS = r"""
     const emit = (payload) => {
         try {
             if (typeof window.__proxyFolifEvent === "function") {
-                window.__proxyFolifEvent(payload);
+                const tagged = (payload && typeof payload === "object" && payload.epoch === undefined)
+                    ? { ...payload, epoch: window.__proxyReqEpoch || 0 }
+                    : payload;
+                window.__proxyFolifEvent(tagged);
             }
         } catch (e) {}
     };
@@ -39,7 +42,8 @@ INTERCEPTOR_JS = r"""
     window.fetch = async function(input, init) {
         const url = extractUrl(input);
         const match = isFolif(url) && (!init || !init.__fromProxy);
-        if (match) emit({ type: "start", url });
+        const epoch = window.__proxyReqEpoch || 0;
+        if (match) emit({ type: "start", url, epoch });
         try {
             const response = await origFetch.apply(this, arguments);
             if (match) {
@@ -53,25 +57,25 @@ INTERCEPTOR_JS = r"""
                                 const { done, value } = await reader.read();
                                 if (done) break;
                                 const chunk = decoder.decode(value, { stream: true });
-                                if (chunk) emit({ type: "chunk", chunk });
+                                if (chunk) emit({ type: "chunk", chunk, epoch });
                             }
                             const tail = decoder.decode();
-                            if (tail) emit({ type: "chunk", chunk: tail });
+                            if (tail) emit({ type: "chunk", chunk: tail, epoch });
                         } catch (e) {
                         } finally {
-                            emit({ type: "end" });
+                            emit({ type: "end", epoch });
                         }
                     })();
                 } else {
                     cloned.text()
-                        .then((text) => { if (text) emit({ type: "chunk", chunk: text }); })
+                        .then((text) => { if (text) emit({ type: "chunk", chunk: text, epoch }); })
                         .catch(() => {})
-                        .finally(() => emit({ type: "end" }));
+                        .finally(() => emit({ type: "end", epoch }));
                 }
             }
             return response;
         } catch (err) {
-            if (match) emit({ type: "end" });
+            if (match) emit({ type: "end", epoch });
             throw err;
         }
     };
@@ -82,9 +86,10 @@ INTERCEPTOR_JS = r"""
             const urlStr = extractUrl(url);
             if (isFolif(urlStr)) {
                 let lastLen = 0;
+                const epoch = window.__proxyReqEpoch || 0;
                 this.addEventListener("loadstart", () => {
                     lastLen = 0;
-                    emit({ type: "start", url: urlStr });
+                    emit({ type: "start", url: urlStr, epoch });
                 });
                 const drain = () => {
                     try {
@@ -92,18 +97,18 @@ INTERCEPTOR_JS = r"""
                         if (fullText.length > lastLen) {
                             const chunk = fullText.slice(lastLen);
                             lastLen = fullText.length;
-                            emit({ type: "chunk", chunk });
+                            emit({ type: "chunk", chunk, epoch });
                         }
                     } catch (e) {}
                 };
                 this.addEventListener("progress", drain);
                 this.addEventListener("readystatechange", () => {
                     if (this.readyState === 3 || this.readyState === 4) drain();
-                    if (this.readyState === 4) emit({ type: "end" });
+                    if (this.readyState === 4) emit({ type: "end", epoch });
                 });
-                this.addEventListener("error", () => emit({ type: "end" }));
-                this.addEventListener("abort", () => emit({ type: "end" }));
-                this.addEventListener("timeout", () => emit({ type: "end" }));
+                this.addEventListener("error", () => emit({ type: "end", epoch }));
+                this.addEventListener("abort", () => emit({ type: "end", epoch }));
+                this.addEventListener("timeout", () => emit({ type: "end", epoch }));
             }
         } catch (e) {}
         return origOpen.apply(this, arguments);
@@ -577,7 +582,10 @@ async def _scrape_dom_fallback(page, min_turn_index: int = 0) -> tuple[str, bool
         return "", False, False
 
 
-async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
+async def stream_slot_events(
+    slot: PageSlot,
+    is_disconnected=None,
+) -> AsyncIterator[dict]:
     """Consumes pushed `/async/folif` events from `slot.queue` with a DOM fallback."""
     start = time.monotonic()
     raw_buffer: list[str] = []
@@ -585,23 +593,78 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
     stream_completed_once = False
     emitted_full = ""
     last_change_time = time.monotonic()
+    last_parse_time = 0.0
+    buffer_dirty = False
     has_received_content = False
     dom_complete = False
 
     raw_query = getattr(slot, "last_submitted_query", "")
     last_query = raw_query if isinstance(raw_query, str) else ""
+    raw_epoch = getattr(slot, "event_epoch", None)
+    expected_epoch = raw_epoch if isinstance(raw_epoch, int) else None
+    parse_min_interval = max(0.0, float(settings.parse_min_interval))
+
+    def _flush_buffer() -> dict | None:
+        nonlocal last_parse_time, buffer_dirty, has_received_content, emitted_full
+        if not buffer_dirty or not raw_buffer:
+            return None
+        buffer_dirty = False
+        last_parse_time = time.monotonic()
+        _, full_text = extract_folif_text("".join(raw_buffer))
+        if full_text and _is_echoed_prompt(full_text, last_query):
+            full_text = ""
+        if not full_text or full_text == emitted_full:
+            return None
+        if emitted_full and not full_text.startswith(emitted_full):
+            # Ignore non-prefix rewrites while streaming to avoid splicing garbled text.
+            # If the new text is strictly longer and genuinely replaced a transient snippet
+            # before completion, wait for final DOM/idle rather than duplicating output.
+            return None
+        has_received_content = True
+        delta = full_text[len(emitted_full):]
+        emitted_full = full_text
+        if not delta:
+            return None
+        return {
+            "status": "streaming",
+            "delta": delta,
+            "full_text": emitted_full,
+            "done": False,
+        }
 
     while True:
+        if is_disconnected is not None:
+            try:
+                if await is_disconnected():
+                    yield {
+                        "status": "cancelled",
+                        "message": "Client disconnected.",
+                        "full_text": emitted_full,
+                        "done": True,
+                    }
+                    return
+            except Exception:
+                pass
+
         elapsed = time.monotonic() - start
         remaining = settings.max_wait - elapsed
         if remaining <= 0:
             break
 
         grace = settings.post_complete_grace if (stream_completed_once or dom_complete) else settings.stable_for
-        wait_timeout = min(remaining, grace if (has_received_content and active_streams == 0) else 0.15)
+        if buffer_dirty:
+            wait_timeout = min(remaining, max(0.02, parse_min_interval - (time.monotonic() - last_parse_time)))
+        else:
+            wait_timeout = min(remaining, grace if (has_received_content and active_streams == 0) else 0.15)
 
+        force_parse = False
         try:
-            event = await asyncio.wait_for(slot.queue.get(), timeout=max(0.05, wait_timeout))
+            event = await asyncio.wait_for(slot.queue.get(), timeout=max(0.02, wait_timeout))
+            if not isinstance(event, dict):
+                continue
+            ev_epoch = event.get("epoch")
+            if expected_epoch is not None and isinstance(ev_epoch, int) and ev_epoch != expected_epoch:
+                continue
             etype = event.get("type")
             if etype == "start":
                 active_streams += 1
@@ -610,49 +673,42 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
                 chunk = event.get("chunk") or ""
                 if chunk:
                     raw_buffer.append(chunk)
+                    buffer_dirty = True
                     last_change_time = time.monotonic()
-                    _, full_text = extract_folif_text("".join(raw_buffer))
-                    if full_text and _is_echoed_prompt(full_text, last_query):
-                        full_text = ""
-                    if full_text and full_text != emitted_full:
-                        has_received_content = True
-                        delta = (
-                            full_text[len(emitted_full):]
-                            if full_text.startswith(emitted_full)
-                            else full_text
-                        )
-                        emitted_full = full_text
-                        if delta:
-                            yield {
-                                "status": "streaming",
-                                "delta": delta,
-                                "full_text": emitted_full,
-                                "done": False,
-                            }
+                    if (time.monotonic() - last_parse_time) >= parse_min_interval:
+                        force_parse = True
             elif etype == "end":
                 active_streams = max(0, active_streams - 1)
                 if active_streams == 0:
                     stream_completed_once = True
                 last_change_time = time.monotonic()
+                force_parse = True
         except asyncio.TimeoutError:
-            pass
+            if buffer_dirty:
+                force_parse = True
+
+        if force_parse or (buffer_dirty and (time.monotonic() - last_parse_time) >= parse_min_interval):
+            parsed_ev = _flush_buffer()
+            if parsed_ev is not None:
+                yield parsed_ev
 
         if not has_received_content and (time.monotonic() - start) >= 2.0 and active_streams == 0:
             dom_text, dom_complete, _ = await _scrape_dom_fallback(slot.page, slot.turn_counter)
             if dom_text and _is_echoed_prompt(dom_text, last_query):
                 dom_text = ""
             if dom_text and dom_text != emitted_full:
-                has_received_content = True
-                delta = dom_text[len(emitted_full):] if dom_text.startswith(emitted_full) else dom_text
-                emitted_full = dom_text
-                last_change_time = time.monotonic()
-                if delta:
-                    yield {
-                        "status": "streaming",
-                        "delta": delta,
-                        "full_text": emitted_full,
-                        "done": False,
-                    }
+                if not emitted_full or dom_text.startswith(emitted_full):
+                    has_received_content = True
+                    delta = dom_text[len(emitted_full):]
+                    emitted_full = dom_text
+                    last_change_time = time.monotonic()
+                    if delta:
+                        yield {
+                            "status": "streaming",
+                            "delta": delta,
+                            "full_text": emitted_full,
+                            "done": False,
+                        }
         idle = time.monotonic() - last_change_time
         if has_received_content and active_streams == 0:
             required_idle = (
@@ -661,6 +717,10 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
                 else settings.stable_for
             )
             if idle >= required_idle:
+                parsed_ev = _flush_buffer()
+                if parsed_ev is not None:
+                    yield parsed_ev
+                    continue
                 dom_text, dom_complete, stop_visible = await _scrape_dom_fallback(slot.page, slot.turn_counter)
                 if dom_text and _is_echoed_prompt(dom_text, last_query):
                     dom_text = ""
@@ -698,6 +758,11 @@ async def stream_slot_events(slot: PageSlot) -> AsyncIterator[dict]:
                     "done": True,
                 }
                 return
+
+    if buffer_dirty:
+        parsed_ev = _flush_buffer()
+        if parsed_ev is not None:
+            yield parsed_ev
 
     if emitted_full:
         slot.turn_counter += 1

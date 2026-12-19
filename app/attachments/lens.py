@@ -104,6 +104,11 @@ def pb_find(items: list | None, path: list[int]):
 def prepare_lens_jpeg(att: Attachment) -> bytes:
     """Flattens alpha, caps dimensions, and encodes an attachment as JPEG."""
     img = Image.open(io.BytesIO(att.data))
+    w, h = img.size
+    if w * h > settings.lens_max_image_pixels:
+        raise ValueError(
+            f"Image dimensions ({w}x{h}) exceed the {settings.lens_max_image_pixels:,} pixel limit."
+        )
     img.load()
     if img.mode in ("RGBA", "LA", "P"):
         rgba = img.convert("RGBA")
@@ -169,7 +174,13 @@ async ([method, url, bodyB64, apiKey]) => {
 
 async def _lens_fetch(page: Page, method: str, path: str, body: bytes | None = None) -> dict:
     body_b64 = base64.b64encode(body).decode("ascii") if body else None
-    return await page.evaluate(LENS_FETCH_JS, [method, LENS_API_BASE + path, body_b64, LENS_API_KEY]) or {}
+    return (
+        await page.evaluate(
+            LENS_FETCH_JS,
+            [method, LENS_API_BASE + path, body_b64, settings.lens_api_key or LENS_API_KEY],
+        )
+        or {}
+    )
 
 
 async def lens_upload_image(page: Page, att: Attachment) -> tuple[str, str]:
@@ -209,7 +220,12 @@ async def lens_upload_image(page: Page, att: Attachment) -> tuple[str, str]:
     context = (
         pb_var(1, 3)
         + pb_var(2, 38)
-        + pb_bytes(4, pb_str(1, "en-US") + pb_str(2, "US") + pb_str(3, "America/New_York"))
+        + pb_bytes(
+            4,
+            pb_str(1, settings.lens_locale)
+            + pb_str(2, settings.lens_region)
+            + pb_str(3, settings.lens_timezone),
+        )
     )
     body = pb_bytes(
         1,

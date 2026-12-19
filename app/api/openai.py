@@ -25,11 +25,23 @@ def _openai_error(
     status: int = 400,
     err_type: str = "invalid_request_error",
     code: str | None = None,
+    headers: dict[str, str] | None = None,
 ) -> JSONResponse:
     return JSONResponse(
         status_code=status,
         content={"error": {"message": message, "type": err_type, "param": None, "code": code}},
+        headers=headers,
     )
+
+
+def _known_models() -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for m in [settings.target_model_name, *settings.openai_model_aliases]:
+        if m not in seen:
+            seen.add(m)
+            out.append(m)
+    return out
 
 
 def require_api_key(authorization: str | None = Header(default=None)) -> JSONResponse | None:
@@ -168,6 +180,9 @@ async def _retry_no_response_if_needed(slot) -> bool:
     if not isinstance(retry_q, str) or not retry_q.strip():
         return False
     slot.clear_queue()
+    sync_epoch = getattr(browser_manager, "_sync_epoch", None)
+    if callable(sync_epoch):
+        await sync_epoch(slot)
     await asyncio.sleep(0.5)
     return await browser_manager.send_chat_message(slot, retry_q)
 
@@ -177,18 +192,31 @@ async def health():
     return await browser_manager.pool_status()
 
 
+@router.get("/metrics")
+async def metrics(auth_err: JSONResponse | None = Depends(require_api_key)):
+    if auth_err is not None:
+        return auth_err
+    return browser_manager.metrics()
+
+
+@router.delete("/v1/threads/{thread_id}")
+@router.delete("/threads/{thread_id}")
+async def delete_thread(thread_id: str, auth_err: JSONResponse | None = Depends(require_api_key)):
+    if auth_err is not None:
+        return auth_err
+    removed = await browser_manager.delete_thread(thread_id)
+    if not removed:
+        return _openai_error(f"Thread '{thread_id}' not found.", 404, "invalid_request_error", "thread_not_found")
+    return {"id": thread_id, "object": "thread.deleted", "deleted": True}
+
+
 @router.get("/v1/models")
 @router.get("/models")
 async def list_models(auth_err: JSONResponse | None = Depends(require_api_key)):
     if auth_err is not None:
         return auth_err
     now = int(time.time())
-    seen: set[str] = set()
-    data = []
-    for m in [settings.target_model_name, *settings.openai_model_aliases]:
-        if m not in seen:
-            seen.add(m)
-            data.append({"id": m, "object": "model", "created": now, "owned_by": "google"})
+    data = [{"id": m, "object": "model", "created": now, "owned_by": "google"} for m in _known_models()]
     return {"object": "list", "data": data}
 
 
@@ -197,6 +225,8 @@ async def list_models(auth_err: JSONResponse | None = Depends(require_api_key)):
 async def get_model(model_id: str, auth_err: JSONResponse | None = Depends(require_api_key)):
     if auth_err is not None:
         return auth_err
+    if model_id not in _known_models():
+        return _openai_error(f"The model '{model_id}' does not exist.", 404, "invalid_request_error", "model_not_found")
     return {"id": model_id, "object": "model", "created": int(time.time()), "owned_by": "google"}
 
 
@@ -239,9 +269,11 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
     stream = bool(payload.get("stream", False))
     stream_opts = payload.get("stream_options") or {}
     include_usage = bool(isinstance(stream_opts, dict) and stream_opts.get("include_usage"))
-    thread_id = str(request.headers.get("x-gemini-thread-id") or payload.get("user") or "").strip() or None
+    user_thread = str(payload.get("user") or "") if settings.allow_user_as_thread_id else ""
+    thread_id = str(request.headers.get("x-gemini-thread-id") or user_thread).strip() or None
     new_thread = bool(payload.get("new_thread", False))
     latest_prompt = messages_to_prompt([messages[-1]], json_mode=json_mode) if len(messages) > 1 else prompt
+    target_model = settings.target_model_name if model in settings.openai_model_aliases else model
 
     slot, err = await browser_manager.prepare_slot_and_submit(
         prompt,
@@ -250,9 +282,15 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
         thread_id=thread_id,
         new_thread=new_thread,
         latest_query=latest_prompt,
+        model=target_model,
     )
     if err or slot is None:
-        return _openai_error(err or "Failed to submit prompt.", 500, "server_error", "backend_error")
+        status = getattr(err, "status_code", 500)
+        err_type = getattr(err, "err_type", "server_error")
+        code = getattr(err, "code", "backend_error")
+        retry_after = getattr(err, "retry_after", None)
+        headers = {"Retry-After": str(retry_after)} if retry_after else None
+        return _openai_error(str(err or "Failed to submit prompt."), status, err_type, code, headers=headers)
 
     completion_id = "chatcmpl-" + uuid.uuid4().hex[:24]
     created = int(time.time())
@@ -275,6 +313,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                     continue
                 break
             succeeded = bool(final_ev and final_ev.get("status") == "success")
+            browser_manager.record_metric("requests_ok" if succeeded else "requests_failed")
         finally:
             await browser_manager.release_slot(
                 slot,
@@ -326,12 +365,16 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
         finish = "stop"
         errored = False
         completed = False
+        cancelled = False
         try:
             yield make_sse([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None, "logprobs": None}])
             for attempt in range(3):
                 retry_needed = False
                 buffered = ""
-                async for ev in stream_slot_events(slot):
+                async for ev in stream_slot_events(slot, is_disconnected=request.is_disconnected):
+                    if ev.get("status") == "cancelled":
+                        cancelled = True
+                        break
                     full = ev.get("full_text") or ""
                     if not sent and full and _NO_RESPONSE_MSG.startswith(full.strip()):
                         buffered = full
@@ -340,7 +383,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                             break
                         if not ev.get("done"):
                             continue
-                    if len(full) > len(sent):
+                    if len(full) > len(sent) and full.startswith(sent):
                         piece = full[len(sent):]
                         sent = full
                         yield make_sse([{"index": 0, "delta": {"content": piece}, "finish_reason": None, "logprobs": None}])
@@ -363,6 +406,8 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                             if ev.get("mode") == "stream_timeout_partial":
                                 finish = "length"
                         break
+                if cancelled:
+                    break
                 if retry_needed:
                     continue
                 if buffered and not sent and not errored:
@@ -370,13 +415,25 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                     yield make_sse([{"index": 0, "delta": {"content": buffered}, "finish_reason": None, "logprobs": None}])
                 break
 
+            if cancelled:
+                await browser_manager.click_stop_if_visible(slot.page)
+                browser_manager.record_metric("requests_failed")
+                return
             if not errored:
+                browser_manager.record_metric("requests_ok")
                 yield make_sse([{"index": 0, "delta": {}, "finish_reason": finish, "logprobs": None}])
                 if include_usage:
                     yield make_sse([], usage=_usage(prompt, sent))
+            else:
+                browser_manager.record_metric("requests_failed")
             yield "data: [DONE]\n\n"
+        except asyncio.CancelledError:
+            cancelled = True
+            await browser_manager.click_stop_if_visible(slot.page)
+            browser_manager.record_metric("requests_failed")
+            raise
         finally:
-            keep = bool(thread_id and completed and not errored)
+            keep = bool(thread_id and completed and not errored and not cancelled)
             await browser_manager.release_slot(
                 slot,
                 reset_in_background=not keep,

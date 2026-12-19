@@ -79,7 +79,7 @@ def test_openai_models_and_chat_completions(monkeypatch):
         AsyncMock(return_value=None),
     )
 
-    async def fake_stream(slot):
+    async def fake_stream(slot, is_disconnected=None):
         yield {"status": "streaming", "delta": "Hello ", "full_text": "Hello ", "done": False}
         yield {"status": "success", "delta": "", "full_text": "Hello world!", "done": True}
 
@@ -407,7 +407,7 @@ def test_prepare_skips_initialize_for_clean_home_slot(monkeypatch):
 
     init_calls = []
 
-    async def fake_initialize(s):
+    async def fake_initialize(s, model_name=None):
         init_calls.append(s)
 
     sent = []
@@ -435,7 +435,7 @@ def test_prepare_initializes_dirty_slot(monkeypatch):
 
     init_calls = []
 
-    async def fake_initialize(s):
+    async def fake_initialize(s, model_name=None):
         init_calls.append(s)
 
     sent = []
