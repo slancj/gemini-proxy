@@ -400,3 +400,58 @@ def test_web_results_fallback_auto_followup_non_stream_and_stream(monkeypatch):
         assert "top web results" not in r.text
         assert "Recovered!" in r.text
         assert len(sent_followups) == 1
+
+
+def test_stream_survives_mid_stream_pause_until_dom_complete(monkeypatch):
+    """Google AI Mode pauses 2-3s between sections with complete=False and stop=False."""
+    import time as _t
+    from app.browser import interceptor as interceptor_mod
+
+    monkeypatch.setattr(settings, "post_complete_grace", 0.05)
+    monkeypatch.setattr(settings, "stable_for", 0.15)  # would truncate under old logic!
+    monkeypatch.setattr(settings, "max_wait", 5.0)
+
+    t0 = _t.monotonic()
+
+    async def fake_scrape(_page, min_turn_index=0):
+        elapsed = _t.monotonic() - t0
+        if elapsed < 0.8:
+            return "Intro paragraph.", False, False
+        return "Intro paragraph.\n\n## Section 2\n\nFull derivation.", True, False
+
+    monkeypatch.setattr(interceptor_mod, "_scrape_dom_fallback", fake_scrape)
+
+    slot = MagicMock()
+    slot.queue = asyncio.Queue()
+    slot.turn_counter = 0
+    slot.last_submitted_query = "complex question"
+    slot.event_epoch = 1
+
+    async def collect():
+        return [ev async for ev in interceptor_mod.stream_slot_events(slot)]
+
+    events = asyncio.run(collect())
+    assert events[-1]["status"] == "success"
+    assert "## Section 2" in events[-1]["full_text"]
+    assert "Full derivation." in events[-1]["full_text"]
+
+
+def test_extract_handles_headings_display_math_and_inline_entity_divs():
+    from app.browser.interceptor import extract_folif_text
+
+    html = """
+    <div class="n6owBd awi2gc">
+      The <div style="display: contents"><div class="AzjvZe">RTX 5090</div></div> is faster.
+    </div>
+    <div class="ZLzG0d ncoeY E8xBUb">Method 1: Euler's Theorem</div>
+    <div class="cPGBZb anpM1c L0aGx">
+      <div class="dteT0b">
+        <div data-xpm-copy-root data-xpm-math-type="block" data-xpm-latex="7^{40}\\equiv 1\\pmod{100}"></div>
+      </div>
+    </div>
+    """
+    _, full = extract_folif_text(html)
+    assert "The RTX 5090 is faster." in full
+    assert "\nRTX 5090" not in full
+    assert "## Method 1: Euler's Theorem" in full
+    assert "$$7^{40}\\equiv 1\\pmod{100}$$" in full

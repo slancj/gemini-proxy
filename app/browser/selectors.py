@@ -55,9 +55,13 @@ COMPLETION_BUTTONS = (
 NOISE_SELECTOR = (
     "script, style, noscript, svg, button, "
     "[data-ignore-copy], [data-xid='Gd7Hsc'], [data-subtree='aimba'], "
-    "[data-key='aimhl'], span.iMqumd.lrmywc, [role='dialog'], [role='alert'], [role='status'], "
+    "[data-key='aimhl'], span.iMqumd.lrmywc, .iMHp6c, "
+    "[role='dialog'], [role='alert'], [role='status'], "
     "h3.MheKwc, [data-container-id='4'], [data-container-id='rhs-col']"
 )
-BLOCK_SELECTOR = ".n6owBd.awi2gc, .AHmQrc, ul.XSq4R, ol.XSq4R, table, pre"
+BLOCK_SELECTOR = (
+    ".ZLzG0d, .n6owBd.awi2gc, .AHmQrc, .cPGBZb.anpM1c, "
+    "ul.XSq4R, ol.XSq4R, table, .rq1a2, pre"
+)
 CODE_WRAPPER_CLASS = "rq1a2"
 CODE_LANG_SELECTOR = ".GlO4G"

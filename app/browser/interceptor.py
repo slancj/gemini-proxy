@@ -357,6 +357,15 @@ def _normalize_link_href(raw_href: str) -> str:
     return ""
 
 
+def _is_inline_div(node: LexborNode) -> bool:
+    """Google wraps inline entity chips in `<div style='display: contents'>` / `<div class='AzjvZe'>`."""
+    style = (node.attributes.get("style") or "").replace(" ", "").lower()
+    if "display:contents" in style or "display:inline" in style:
+        return True
+    cls = node.attributes.get("class") or ""
+    return "AzjvZe" in cls
+
+
 def _collect_inline_aware_text(node: LexborNode) -> str:
     """Extracts text preserving inline continuity, links, and block breaks."""
     out: list[str] = []
@@ -395,7 +404,7 @@ def _collect_inline_aware_text(node: LexborNode) -> str:
             out.append("\t")
             return
 
-        is_block = tag in _BLOCK_TAGS
+        is_block = tag in _BLOCK_TAGS and not (tag == "div" and _is_inline_div(cur))
         if is_block and out and not out[-1].endswith("\n"):
             out.append("\n")
 
@@ -455,10 +464,21 @@ def _extract_node_text(root: LexborNode) -> str:
             seen_ids.add(block.mem_id)
 
             tag = (block.tag or "").lower()
+            cls = block.attributes.get("class") or ""
             if tag == "pre":
                 fenced = _extract_pre_code(block)
                 if fenced:
                     parts.append(fenced)
+            elif S.CODE_WRAPPER_CLASS in cls:
+                inner_pre = block.css_first("pre")
+                if inner_pre is not None:
+                    fenced = _extract_pre_code(inner_pre)
+                    if fenced:
+                        parts.append(fenced)
+            elif "ZLzG0d" in cls:
+                txt = _clean_ws(_collect_inline_aware_text(block))
+                if txt:
+                    parts.append(f"## {txt}")
             elif tag == "ol":
                 items = [
                     f"{idx}. {_clean_ws(_collect_inline_aware_text(li))}"
@@ -580,7 +600,9 @@ async def _scrape_dom_fallback(page, min_turn_index: int = 0) -> tuple[str, bool
                     b => !b.disabled && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true"
                 );
                 const blocks = Array.from(
-                    latest.querySelectorAll(".n6owBd.awi2gc, .AHmQrc, ul.XSq4R, ol.XSq4R, table, pre")
+                    latest.querySelectorAll(
+                        ".ZLzG0d, .n6owBd.awi2gc, .AHmQrc, .cPGBZb.anpM1c, ul.XSq4R, ol.XSq4R, table, .rq1a2, pre"
+                    )
                 );
                 // Prefer t5, then isolated answer blocks (excludes user-prompt header like "Copied/Copy/Edit"),
                 // and only fall back to the raw turn once completion buttons are enabled.
@@ -762,6 +784,7 @@ async def stream_slot_events(
             if dom_text and _is_echoed_prompt(dom_text, last_query):
                 dom_text = ""
             if dom_text and dom_text != emitted_full:
+                # Stream incremental suffix while Google appends cleanly.
                 if not emitted_full or dom_text.startswith(emitted_full):
                     has_received_content = True
                     delta = dom_text[len(emitted_full):]
@@ -774,6 +797,12 @@ async def stream_slot_events(
                             "full_text": emitted_full,
                             "done": False,
                         }
+                elif dom_complete and not stop_visible and len(dom_text) > len(emitted_full):
+                    # On DOM completion, recover full text if Google reformatted an earlier snippet
+                    # (e.g. inline entity link or equation swap) and broke strict startswith().
+                    has_received_content = True
+                    emitted_full = dom_text
+                    last_change_time = now_mono
             # Fast-finish immediately once Google enables Copy/Good/Bad response buttons.
             if has_received_content and dom_complete and not stop_visible:
                 slot.turn_counter += 1
@@ -817,11 +846,14 @@ async def stream_slot_events(
                         }
         idle = time.monotonic() - last_change_time
         if has_received_content and active_streams == 0:
-            required_idle = (
-                settings.post_complete_grace
-                if (stream_completed_once or dom_complete)
-                else settings.stable_for
-            )
+            if stream_completed_once or dom_complete:
+                required_idle = settings.post_complete_grace
+            elif not saw_folif_event:
+                # Google AI Mode pauses 2-3s between sections (tables/sub-searches) while
+                # Copy/Good/Bad buttons stay absent/disabled and stopVisible stays false.
+                required_idle = max(settings.stable_for * 3.5, 5.0)
+            else:
+                required_idle = settings.stable_for
             if idle >= required_idle:
                 parsed_ev = _flush_buffer()
                 if parsed_ev is not None:
@@ -852,7 +884,7 @@ async def stream_slot_events(
                     last_change_time = time.monotonic()
                     continue
 
-                if len(emitted_full.strip()) < 40 and not dom_complete and idle < settings.stable_for * 2:
+                if len(emitted_full.strip()) < 40 and not dom_complete and idle < required_idle * 2:
                     # Guard against mid-stream fragment truncation when DOM isn't confirmed complete.
                     continue
 
