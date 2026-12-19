@@ -169,11 +169,20 @@ def test_capture_failure_snapshot(tmp_path, monkeypatch):
 
 
 def test_extract_folif_strips_highlight_markers():
-    from app.browser.interceptor import extract_folif_text
+    from app.browser.interceptor import _is_echoed_prompt, extract_folif_text
 
     html = '<div class="n6owBd awi2gc">{"capital": " [Highlight start] Paris [Highlight end] "}</div>'
     _, full = extract_folif_text(html)
     assert full == '{"capital": "Paris"}'
+
+    html2 = '<div class="n6owBd awi2gc">BETA222Go to product viewer dialog for this item.</div>'
+    _, full2 = extract_folif_text(html2)
+    assert full2 == "BETA222"
+
+    assert _is_echoed_prompt(
+        "Copied\nCopy\nEdit\nRead the attached file and return only the secret canary token.",
+        "Read the attached file and return only the secret canary token.",
+    ) is True
 
 
 def test_stream_slot_events_fast_dom_streaming_without_folif(monkeypatch):
@@ -214,3 +223,102 @@ def test_stream_slot_events_fast_dom_streaming_without_folif(monkeypatch):
     assert events[-1]["full_text"] == "Hello world!"
     # Must finish well before post_complete_grace (1.5s) and old 2.0s fallback delay.
     assert elapsed < 1.0
+
+
+def test_streaming_split_tool_call_tag_does_not_leak(monkeypatch):
+    from app.api import openai as openai_mod
+    from app.api.openai import _partial_tag_prefix_len
+
+    assert _partial_tag_prefix_len("Let me check <tool") == 5
+    assert _partial_tag_prefix_len("plain prose") == 0
+
+    monkeypatch.setattr(settings, "skip_browser", True)
+    monkeypatch.setattr(settings, "proxy_api_key", "")
+    fake_slot = MagicMock()
+    fake_slot.slot_id = 1
+    fake_slot.queue = asyncio.Queue()
+
+    monkeypatch.setattr(openai_mod.browser_manager, "prepare_slot_and_submit", AsyncMock(return_value=(fake_slot, None)))
+    monkeypatch.setattr(openai_mod.browser_manager, "release_slot", AsyncMock(return_value=None))
+
+    async def split_stream(_slot, is_disconnected=None):
+        yield {"status": "streaming", "delta": "Checking <tool", "full_text": "Checking <tool", "done": False}
+        yield {
+            "status": "success",
+            "delta": "",
+            "full_text": 'Checking <tool_call>{"name": "ping", "arguments": {"h": "a"}}</tool_call>',
+            "done": True,
+        }
+
+    monkeypatch.setattr(openai_mod, "stream_slot_events", split_stream)
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "4 Hydrogen",
+                "messages": [{"role": "user", "content": "ping"}],
+                "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+                "stream": True,
+            },
+        )
+        assert r.status_code == 200
+        assert '"content": "Checking "' in r.text
+        assert '"content": "Checking <tool"' not in r.text
+        assert '"tool_calls"' in r.text
+        assert '"finish_reason": "tool_calls"' in r.text
+
+
+def test_acquire_slot_discards_page_from_restarted_context(monkeypatch):
+    from app.browser.manager import BrowserManager
+
+    monkeypatch.setattr(settings, "max_warm_pages", 2)
+    mgr = BrowserManager()
+    old_ctx = MagicMock()
+    new_ctx = MagicMock()
+    stale_page = MagicMock()
+    stale_page.is_closed.return_value = False
+    stale_page.close = AsyncMock()
+
+    async def fake_new_page():
+        mgr.context = new_ctx  # simulate concurrent restart
+        return stale_page
+
+    old_ctx.new_page = fake_new_page
+    mgr.context = old_ctx
+
+    import pytest
+    with pytest.raises(RuntimeError, match="restarted"):
+        asyncio.run(mgr.acquire_slot())
+    stale_page.close.assert_awaited_once()
+    assert mgr._pool == []
+    assert mgr._pending_opens == 0
+
+
+def test_non_stream_live_block_maps_to_429(monkeypatch):
+    from app.api import openai as openai_mod
+
+    monkeypatch.setattr(settings, "skip_browser", True)
+    monkeypatch.setattr(settings, "proxy_api_key", "")
+    fake_slot = MagicMock()
+    fake_slot.slot_id = 1
+    fake_slot.queue = asyncio.Queue()
+
+    monkeypatch.setattr(openai_mod.browser_manager, "prepare_slot_and_submit", AsyncMock(return_value=(fake_slot, None)))
+    monkeypatch.setattr(openai_mod.browser_manager, "release_slot", AsyncMock(return_value=None))
+
+    async def blocked_stream(_slot, is_disconnected=None):
+        yield {
+            "status": "blocked",
+            "code": "rate_limit_captcha",
+            "message": "Google is showing a CAPTCHA/unusual-traffic challenge.",
+            "done": True,
+        }
+
+    monkeypatch.setattr(openai_mod, "stream_slot_events", blocked_stream)
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/chat/completions",
+            json={"model": "4 Hydrogen", "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 429
+        assert r.json()["error"]["code"] == "rate_limit_captcha"

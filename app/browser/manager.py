@@ -445,16 +445,16 @@ class BrowserManager:
             pass
         return False
 
-    async def _select_target_model(self, page: Page, model_name: str) -> None:
+    async def _select_target_model(self, page: Page, model_name: str) -> bool:
         # "4 Hydrogen" is already Google AI Mode's default model; opening the popup menu
         # needlessly can interfere with subsequent file-upload menu clicks.
         if not model_name or model_name.strip() == "4 Hydrogen":
-            return
+            return False
         try:
             plus_btns = page.locator(S.PLUS_MENU_BUTTON)
             total = await plus_btns.count()
             if not total:
-                return
+                return False
             for idx in range(total):
                 btn = plus_btns.nth(idx)
                 if not await btn.is_visible():
@@ -466,7 +466,7 @@ class BrowserManager:
                     if await option.get_attribute("aria-checked") != "true":
                         await option.click(timeout=3000)
                         await asyncio.sleep(0.3)
-                        return
+                        return True
                 # Dismiss the menu cleanly and wait for the Material backdrop to disappear.
                 await page.mouse.click(10, 10)
                 try:
@@ -476,9 +476,10 @@ class BrowserManager:
                 except Exception:
                     pass
                 await asyncio.sleep(0.4)
-                return
+                return False
         except Exception as exc:
             print(f"[MODEL] Could not select model '{model_name}': {exc}")
+        return False
 
     @staticmethod
     def _is_ai_home_url(url: str) -> bool:
@@ -529,8 +530,9 @@ class BrowserManager:
             print(f"[PAGE #{slot.slot_id}] initialize: no visible input or redirected (url={slot.page.url}), reloading")
             await slot.page.reload(wait_until="domcontentloaded")
             await self._chat_input_visible(slot.page, timeout_ms=3000)
-        await self._select_target_model(slot.page, target_model)
-        await asyncio.sleep(0.5)
+        switched = await self._select_target_model(slot.page, target_model)
+        if switched:
+            await asyncio.sleep(0.5)
         slot.active_model = target_model
         slot.turn_counter = 0
         slot.initialized = True
@@ -633,6 +635,15 @@ class BrowserManager:
 
         async with self._pool_cond:
             self._pending_opens = max(0, self._pending_opens - 1)
+            if self.context is not ctx:
+                # Context restarted while new_page() was in flight; discard stale tab.
+                try:
+                    if not page.is_closed():
+                        await page.close()
+                except Exception:
+                    pass
+                self._pool_cond.notify_all()
+                raise RuntimeError("Browser context restarted while opening a new page.")
             slot = PageSlot(
                 slot_id=self._next_slot_id,
                 page=page,

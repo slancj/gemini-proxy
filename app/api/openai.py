@@ -193,6 +193,16 @@ async def _retry_no_response_if_needed(slot) -> bool:
     return await browser_manager.send_chat_message(slot, retry_q)
 
 
+def _partial_tag_prefix_len(text: str, tag: str = "<tool_call>") -> int:
+    """Returns trailing length matching a proper prefix of `tag` (case-insensitive)."""
+    lower = text.lower()
+    max_check = min(len(lower), len(tag) - 1)
+    for k in range(max_check, 0, -1):
+        if lower.endswith(tag[:k]):
+            return k
+    return 0
+
+
 @router.get("/health")
 async def health():
     return await browser_manager.pool_status()
@@ -337,11 +347,15 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
             )
 
         if not final_ev or final_ev.get("status") != "success":
+            st = (final_ev or {}).get("status")
+            code = (final_ev or {}).get("code") or ("rate_limit_captcha" if st == "blocked" else "timeout")
+            http_status = 429 if code == "rate_limit_captcha" else (503 if code == "consent_required" else 504)
+            err_type = "rate_limit_error" if http_status == 429 else "server_error"
             return _openai_error(
                 (final_ev or {}).get("message") or f"Response timed out after {settings.max_wait}s.",
-                504,
-                "server_error",
-                "timeout",
+                http_status,
+                err_type,
+                code,
             )
 
         text = final_ev.get("full_text") or ""
@@ -464,9 +478,15 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                             if not ev.get("done") and not stopped:
                                 continue
                         elif len(candidate) > len(sent):
-                            piece = candidate[len(sent):]
-                            sent = candidate
-                            yield make_sse([{"index": 0, "delta": {"content": piece}, "finish_reason": None, "logprobs": None}])
+                            emit_upto = len(candidate)
+                            if tools_block and not ev.get("done") and not stopped:
+                                hold = _partial_tag_prefix_len(candidate)
+                                if hold:
+                                    emit_upto = max(len(sent), len(candidate) - hold)
+                            if emit_upto > len(sent):
+                                piece = candidate[len(sent):emit_upto]
+                                sent = candidate[:emit_upto]
+                                yield make_sse([{"index": 0, "delta": {"content": piece}, "finish_reason": None, "logprobs": None}])
                         if stopped:
                             completed = True
                             finish = "stop"
@@ -475,11 +495,14 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                     if ev.get("done"):
                         if ev.get("status") != "success":
                             errored = True
+                            err_status = ev.get("status")
+                            err_code = ev.get("code") or ("rate_limit_captcha" if err_status == "blocked" else "timeout")
+                            err_type = "rate_limit_error" if err_code == "rate_limit_captcha" else "server_error"
                             err_body = {
                                 "error": {
                                     "message": ev.get("message") or f"Response timed out after {settings.max_wait}s.",
-                                    "type": "server_error",
-                                    "code": "timeout",
+                                    "type": err_type,
+                                    "code": err_code,
                                 }
                             }
                             yield f"data: {json.dumps(err_body)}\n\n"
@@ -564,5 +587,7 @@ async def ask(q: str = Query(..., min_length=1), auth_err: JSONResponse | None =
     finally:
         await browser_manager.release_slot(slot, reset_in_background=True)
     if not final_ev or final_ev.get("status") != "success":
+        browser_manager.record_metric("requests_failed")
         return JSONResponse(status_code=504, content=final_ev or {"status": "timeout"})
+    browser_manager.record_metric("requests_ok")
     return {"status": "success", "model": settings.target_model_name, "answer": final_ev.get("full_text", "")}

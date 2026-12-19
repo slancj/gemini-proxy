@@ -272,9 +272,15 @@ _THINKING_PLACEHOLDERS = {
     "thinking...",
     "searching",
     "searching...",
+    "searching the web",
+    "searching the web...",
     "generating",
     "generating...",
     "looking up",
+    "one moment",
+    "one moment...",
+    "just a moment",
+    "just a moment...",
 }
 _UI_CHROME_RE = re.compile(
     r"^(?:shared\s+\d+\s+files?(?:\s*show\s+(?:all|less))*|(?:show\s+(?:all|less)\s*)+)$",
@@ -479,9 +485,14 @@ def _extract_node_text(root: LexborNode) -> str:
     return _clean_ws(_collect_inline_aware_text(root))
 
 
-_ECHO_NOISE_LINE_RE = re.compile(r"^(?:shared|\d+\s+files?|show\s+(?:all|less))$", re.IGNORECASE)
+_ECHO_NOISE_LINE_RE = re.compile(
+    r"^(?:shared|\d+\s+files?|show\s+(?:all|less)|copied|copy|edit)$", re.IGNORECASE
+)
 _TRAILING_SHARED_RE = re.compile(r"(?:\n|^)Shared\s*\n\d+\s+files?(?:\s*\nShow\s+(?:all|less))*\s*$", re.IGNORECASE)
-_HIGHLIGHT_MARKER_RE = re.compile(r"\s*\[Highlight\s+(?:start|end)\]\s*", re.IGNORECASE)
+_HIGHLIGHT_MARKER_RE = re.compile(
+    r"\s*(?:\[Highlight\s+(?:start|end)\]|Go to product viewer dialog for this item\.?)\s*",
+    re.IGNORECASE,
+)
 
 
 def _is_echoed_prompt(candidate: str, submitted_query: str) -> bool:
@@ -561,14 +572,22 @@ async def _scrape_dom_fallback(page, min_turn_index: int = 0) -> tuple[str, bool
                 const enabled = btns.length > 0 && btns.every(
                     b => !b.disabled && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true"
                 );
-                const hasAnswerBlocks = !!(
-                    latest.querySelector(".n6owBd.awi2gc, .AHmQrc, ul.XSq4R, ol.XSq4R, table, pre")
+                const blocks = Array.from(
+                    latest.querySelectorAll(".n6owBd.awi2gc, .AHmQrc, ul.XSq4R, ol.XSq4R, table, pre")
                 );
-                // Do not fall back to the raw turn container before an assistant block or copy/feedback buttons exist,
-                // otherwise initial page loads (e.g. file uploads) scrape the echoed user prompt.
-                const target = t5 || ((hasAnswerBlocks || (enabled && !stopVisible)) ? latest : null);
-                if (!target) return { html: "", complete: false, stopVisible };
-                return { html: target.outerHTML || "", complete: enabled && !stopVisible, stopVisible };
+                // Prefer t5, then isolated answer blocks (excludes user-prompt header like "Copied/Copy/Edit"),
+                // and only fall back to the raw turn once completion buttons are enabled.
+                if (t5) {
+                    return { html: t5.outerHTML || "", complete: enabled && !stopVisible, stopVisible };
+                }
+                if (blocks.length > 0) {
+                    const topBlocks = blocks.filter(b => !blocks.some(o => o !== b && o.contains(b)));
+                    return { html: topBlocks.map(b => b.outerHTML || "").join(""), complete: enabled && !stopVisible, stopVisible };
+                }
+                if (enabled && !stopVisible) {
+                    return { html: latest.outerHTML || "", complete: true, stopVisible: false };
+                }
+                return { html: "", complete: false, stopVisible };
             }""",
             min_turn_index,
         )
@@ -581,6 +600,31 @@ async def _scrape_dom_fallback(page, min_turn_index: int = 0) -> tuple[str, bool
         return full_text, bool(res.get("complete", False)), stop_visible
     except Exception:
         return "", False, False
+
+
+async def _detect_live_block(page) -> tuple[str, str] | None:
+    """Fast mid-stream check for Google CAPTCHA / consent interstitials."""
+    try:
+        info = await page.evaluate(
+            """() => {
+                const text = (document.body ? document.body.innerText.slice(0, 2000) : "").toLowerCase();
+                const captcha = !!document.querySelector(
+                    "iframe[src*='recaptcha'], iframe[src*='captcha'], form#captcha-form, textarea#g-recaptcha-response"
+                );
+                return { text, captcha, url: location.href };
+            }"""
+        )
+    except Exception:
+        return None
+    if not isinstance(info, dict):
+        return None
+    text = info.get("text") or ""
+    url = info.get("url") or ""
+    if info.get("captcha") or "unusual traffic" in text:
+        return ("rate_limit_captcha", "Google is showing a CAPTCHA/unusual-traffic challenge.")
+    if "before you continue" in text or "consent.google.com" in url:
+        return ("consent_required", "Google is showing a consent page; accept it once in the browser profile.")
+    return None
 
 
 async def stream_slot_events(
@@ -601,6 +645,7 @@ async def stream_slot_events(
     last_dom_poll = 0.0
     dom_poll_interval = 0.12
     saw_folif_event = False
+    checked_live_block = False
 
     raw_query = getattr(slot, "last_submitted_query", "")
     last_query = raw_query if isinstance(raw_query, str) else ""
@@ -729,6 +774,19 @@ async def stream_slot_events(
                     "status": "success",
                     "delta": "",
                     "full_text": emitted_full,
+                    "done": True,
+                }
+                return
+
+        if not has_received_content and not checked_live_block and (time.monotonic() - start) >= 3.0 and active_streams == 0:
+            checked_live_block = True
+            block = await _detect_live_block(slot.page)
+            if block is not None:
+                code, msg = block
+                yield {
+                    "status": "blocked",
+                    "code": code,
+                    "message": msg,
                     "done": True,
                 }
                 return
