@@ -55,7 +55,7 @@ COMPLETION_BUTTONS = (
 NOISE_SELECTOR = (
     "script, style, noscript, svg, button, "
     "[data-ignore-copy], [data-xid='Gd7Hsc'], [data-subtree='aimba'], "
-    "[data-key='aimhl'], [role='dialog'], [role='alert'], [role='status'], "
+    "[data-key='aimhl'], span.iMqumd.lrmywc, [role='dialog'], [role='alert'], [role='status'], "
     "h3.MheKwc, [data-container-id='4'], [data-container-id='rhs-col']"
 )
 BLOCK_SELECTOR = ".n6owBd.awi2gc, .AHmQrc, ul.XSq4R, ol.XSq4R, table, pre"

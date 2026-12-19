@@ -472,7 +472,7 @@ def _extract_node_text(root: LexborNode) -> str:
                     f"• {_clean_ws(_collect_inline_aware_text(li))}"
                     for li in block.css("li")
                 ]
-                items = [it for it in items if it != "•"]
+                items = [it for it in items if it.strip("• \t\xa0\n")]
                 if items:
                     parts.append("\n".join(items))
             else:
@@ -485,14 +485,21 @@ def _extract_node_text(root: LexborNode) -> str:
     return _clean_ws(_collect_inline_aware_text(root))
 
 
+def _strip_noise_markers(text: str) -> str:
+    """Removes Google screen-reader markers without corrupting code indentation or prose spaces."""
+    text = re.sub(r"\s*Go to product viewer dialog for this item\.?\s*", "", text, flags=re.IGNORECASE)
+    # Strip Highlight markers inside JSON quotes without leaving stray padding,
+    # while keeping normal spaces between surrounding prose words (and never collapsing code indentation).
+    text = re.sub(r'"[ \t]*\[Highlight\s+(?:start|end)\][ \t]*', '"', text, flags=re.IGNORECASE)
+    text = re.sub(r'[ \t]*\[Highlight\s+(?:start|end)\][ \t]*"', '"', text, flags=re.IGNORECASE)
+    text = re.sub(r"\[Highlight\s+(?:start|end)\]", "", text, flags=re.IGNORECASE)
+    return text.strip()
+
+
 _ECHO_NOISE_LINE_RE = re.compile(
     r"^(?:shared|\d+\s+files?|show\s+(?:all|less)|copied|copy|edit)$", re.IGNORECASE
 )
 _TRAILING_SHARED_RE = re.compile(r"(?:\n|^)Shared\s*\n\d+\s+files?(?:\s*\nShow\s+(?:all|less))*\s*$", re.IGNORECASE)
-_HIGHLIGHT_MARKER_RE = re.compile(
-    r"\s*(?:\[Highlight\s+(?:start|end)\]|Go to product viewer dialog for this item\.?)\s*",
-    re.IGNORECASE,
-)
 
 
 def _is_echoed_prompt(candidate: str, submitted_query: str) -> bool:
@@ -540,8 +547,8 @@ def extract_folif_text(raw_html: str) -> tuple[str, str]:
     if not short_answer and full_text:
         short_answer = full_text
 
-    short_answer = _HIGHLIGHT_MARKER_RE.sub("", _TRAILING_SHARED_RE.sub("", strip_attachment_banner(short_answer))).strip()
-    full_text = _HIGHLIGHT_MARKER_RE.sub("", _TRAILING_SHARED_RE.sub("", strip_attachment_banner(full_text))).strip()
+    short_answer = _strip_noise_markers(_TRAILING_SHARED_RE.sub("", strip_attachment_banner(short_answer)))
+    full_text = _strip_noise_markers(_TRAILING_SHARED_RE.sub("", strip_attachment_banner(full_text)))
     if is_thinking_placeholder(full_text):
         return "", ""
     return short_answer, full_text
