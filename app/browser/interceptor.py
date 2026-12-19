@@ -481,6 +481,7 @@ def _extract_node_text(root: LexborNode) -> str:
 
 _ECHO_NOISE_LINE_RE = re.compile(r"^(?:shared|\d+\s+files?|show\s+(?:all|less))$", re.IGNORECASE)
 _TRAILING_SHARED_RE = re.compile(r"(?:\n|^)Shared\s*\n\d+\s+files?(?:\s*\nShow\s+(?:all|less))*\s*$", re.IGNORECASE)
+_HIGHLIGHT_MARKER_RE = re.compile(r"\s*\[Highlight\s+(?:start|end)\]\s*", re.IGNORECASE)
 
 
 def _is_echoed_prompt(candidate: str, submitted_query: str) -> bool:
@@ -528,8 +529,8 @@ def extract_folif_text(raw_html: str) -> tuple[str, str]:
     if not short_answer and full_text:
         short_answer = full_text
 
-    short_answer = _TRAILING_SHARED_RE.sub("", strip_attachment_banner(short_answer)).strip()
-    full_text = _TRAILING_SHARED_RE.sub("", strip_attachment_banner(full_text)).strip()
+    short_answer = _HIGHLIGHT_MARKER_RE.sub("", _TRAILING_SHARED_RE.sub("", strip_attachment_banner(short_answer))).strip()
+    full_text = _HIGHLIGHT_MARKER_RE.sub("", _TRAILING_SHARED_RE.sub("", strip_attachment_banner(full_text))).strip()
     if is_thinking_placeholder(full_text):
         return "", ""
     return short_answer, full_text
@@ -560,9 +561,12 @@ async def _scrape_dom_fallback(page, min_turn_index: int = 0) -> tuple[str, bool
                 const enabled = btns.length > 0 && btns.every(
                     b => !b.disabled && !b.hasAttribute("disabled") && b.getAttribute("aria-disabled") !== "true"
                 );
+                const hasAnswerBlocks = !!(
+                    latest.querySelector(".n6owBd.awi2gc, .AHmQrc, ul.XSq4R, ol.XSq4R, table, pre")
+                );
                 // Do not fall back to the raw turn container before an assistant block or copy/feedback buttons exist,
                 // otherwise initial page loads (e.g. file uploads) scrape the echoed user prompt.
-                const target = t5 || (enabled && !stopVisible ? latest : null);
+                const target = t5 || ((hasAnswerBlocks || (enabled && !stopVisible)) ? latest : null);
                 if (!target) return { html: "", complete: false, stopVisible };
                 return { html: target.outerHTML || "", complete: enabled && !stopVisible, stopVisible };
             }""",
@@ -594,6 +598,9 @@ async def stream_slot_events(
     buffer_dirty = False
     has_received_content = False
     dom_complete = False
+    last_dom_poll = 0.0
+    dom_poll_interval = 0.12
+    saw_folif_event = False
 
     raw_query = getattr(slot, "last_submitted_query", "")
     last_query = raw_query if isinstance(raw_query, str) else ""
@@ -651,6 +658,8 @@ async def stream_slot_events(
         grace = settings.post_complete_grace if (stream_completed_once or dom_complete) else settings.stable_for
         if buffer_dirty:
             wait_timeout = min(remaining, max(0.02, parse_min_interval - (time.monotonic() - last_parse_time)))
+        elif not saw_folif_event and active_streams == 0:
+            wait_timeout = min(remaining, dom_poll_interval)
         else:
             wait_timeout = min(remaining, grace if (has_received_content and active_streams == 0) else 0.15)
 
@@ -664,9 +673,11 @@ async def stream_slot_events(
                 continue
             etype = event.get("type")
             if etype == "start":
+                saw_folif_event = True
                 active_streams += 1
                 last_change_time = time.monotonic()
             elif etype == "chunk":
+                saw_folif_event = True
                 chunk = event.get("chunk") or ""
                 if chunk:
                     raw_buffer.append(chunk)
@@ -675,6 +686,7 @@ async def stream_slot_events(
                     if (time.monotonic() - last_parse_time) >= parse_min_interval:
                         force_parse = True
             elif etype == "end":
+                saw_folif_event = True
                 active_streams = max(0, active_streams - 1)
                 if active_streams == 0:
                     stream_completed_once = True
@@ -689,7 +701,39 @@ async def stream_slot_events(
             if parsed_ev is not None:
                 yield parsed_ev
 
-        if not has_received_content and (time.monotonic() - start) >= 2.0 and active_streams == 0:
+        now_mono = time.monotonic()
+        # Poll live DOM immediately when no push /async/folif events have arrived
+        # (Patchright runs add_init_script in an isolated world so main-world fetch hooks miss Google's stream).
+        if not saw_folif_event and active_streams == 0 and (now_mono - last_dom_poll) >= dom_poll_interval:
+            last_dom_poll = now_mono
+            dom_text, dom_complete, stop_visible = await _scrape_dom_fallback(slot.page, slot.turn_counter)
+            if dom_text and _is_echoed_prompt(dom_text, last_query):
+                dom_text = ""
+            if dom_text and dom_text != emitted_full:
+                if not emitted_full or dom_text.startswith(emitted_full):
+                    has_received_content = True
+                    delta = dom_text[len(emitted_full):]
+                    emitted_full = dom_text
+                    last_change_time = now_mono
+                    if delta:
+                        yield {
+                            "status": "streaming",
+                            "delta": delta,
+                            "full_text": emitted_full,
+                            "done": False,
+                        }
+            # Fast-finish immediately once Google enables Copy/Good/Bad response buttons.
+            if has_received_content and dom_complete and not stop_visible:
+                slot.turn_counter += 1
+                yield {
+                    "status": "success",
+                    "delta": "",
+                    "full_text": emitted_full,
+                    "done": True,
+                }
+                return
+
+        if not has_received_content and (time.monotonic() - start) >= 2.0 and active_streams == 0 and saw_folif_event:
             dom_text, dom_complete, _ = await _scrape_dom_fallback(slot.page, slot.turn_counter)
             if dom_text and _is_echoed_prompt(dom_text, last_query):
                 dom_text = ""

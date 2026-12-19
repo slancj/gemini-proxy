@@ -111,7 +111,7 @@ def messages_to_prompt(messages: list, json_mode: bool = False) -> str:
         else:
             convo.append(("User", text))
 
-    suffix = "\n\nRespond with only valid JSON, no markdown fences or commentary." if json_mode else ""
+    suffix = "\n\nFormat your answer strictly as a single valid JSON object with no other text." if json_mode else ""
     if not system_parts and len(convo) == 1 and convo[0][0] == "User":
         return convo[0][1] + suffix
 

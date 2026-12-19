@@ -166,3 +166,51 @@ def test_capture_failure_snapshot(tmp_path, monkeypatch):
     assert len(html_files) == 1
     assert "timeout" in html_files[0].read_text(encoding="utf-8")
     page.screenshot.assert_awaited_once()
+
+
+def test_extract_folif_strips_highlight_markers():
+    from app.browser.interceptor import extract_folif_text
+
+    html = '<div class="n6owBd awi2gc">{"capital": " [Highlight start] Paris [Highlight end] "}</div>'
+    _, full = extract_folif_text(html)
+    assert full == '{"capital": "Paris"}'
+
+
+def test_stream_slot_events_fast_dom_streaming_without_folif(monkeypatch):
+    import time as _t
+    from app.browser import interceptor as interceptor_mod
+
+    monkeypatch.setattr(settings, "post_complete_grace", 1.5)
+    monkeypatch.setattr(settings, "stable_for", 2.0)
+    monkeypatch.setattr(settings, "max_wait", 3.0)
+
+    seq = iter([
+        ("Hello", False, False),
+        ("Hello world", False, False),
+        ("Hello world!", True, False),
+    ])
+
+    async def fake_scrape(_page, min_turn_index=0):
+        return next(seq, ("Hello world!", True, False))
+
+    monkeypatch.setattr(interceptor_mod, "_scrape_dom_fallback", fake_scrape)
+
+    slot = MagicMock()
+    slot.queue = asyncio.Queue()
+    slot.turn_counter = 0
+    slot.last_submitted_query = "greet"
+    slot.event_epoch = 1
+
+    t0 = _t.monotonic()
+
+    async def collect():
+        return [ev async for ev in interceptor_mod.stream_slot_events(slot)]
+
+    events = asyncio.run(collect())
+    elapsed = _t.monotonic() - t0
+    deltas = [e["delta"] for e in events if e.get("status") == "streaming"]
+    assert deltas == ["Hello", " world", "!"]
+    assert events[-1]["status"] == "success"
+    assert events[-1]["full_text"] == "Hello world!"
+    # Must finish well before post_complete_grace (1.5s) and old 2.0s fallback delay.
+    assert elapsed < 1.0
