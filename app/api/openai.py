@@ -12,6 +12,12 @@ import uuid
 from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from app.api.format import (
+    apply_stop_sequences,
+    normalize_stop_sequences,
+    validate_json_response,
+)
+from app.api.tools import extract_tool_names, format_tools_prompt, parse_tool_calls
 from app.attachments.loader import Attachment, load_attachment
 from app.browser.interceptor import stream_slot_events
 from app.browser.manager import browser_manager
@@ -253,6 +259,11 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
         "json_object",
         "json_schema",
     )
+    tools = payload.get("tools")
+    tool_choice = payload.get("tool_choice")
+    tools_block = format_tools_prompt(tools, tool_choice)
+    allowed_tool_names = extract_tool_names(tools) if tools_block else []
+    stop_sequences = normalize_stop_sequences(payload.get("stop"))
 
     try:
         files = await asyncio.to_thread(collect_attachments, messages)
@@ -260,6 +271,8 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
         return _openai_error(str(exc), 400)
 
     prompt = messages_to_prompt(messages, json_mode=json_mode)
+    if tools_block:
+        prompt = f"{tools_block}\n\n{prompt}" if prompt.strip() else tools_block
     if not prompt.strip() and files:
         prompt = "Describe the attached file(s)."
     if not prompt.strip():
@@ -273,6 +286,8 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
     thread_id = str(request.headers.get("x-gemini-thread-id") or user_thread).strip() or None
     new_thread = bool(payload.get("new_thread", False))
     latest_prompt = messages_to_prompt([messages[-1]], json_mode=json_mode) if len(messages) > 1 else prompt
+    if tools_block and len(messages) > 1:
+        latest_prompt = f"{tools_block}\n\n{latest_prompt}"
     target_model = settings.target_model_name if model in settings.openai_model_aliases else model
 
     slot, err = await browser_manager.prepare_slot_and_submit(
@@ -330,7 +345,61 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
             )
 
         text = final_ev.get("full_text") or ""
-        finish = "length" if final_ev.get("mode") == "stream_timeout_partial" else "stop"
+        if stop_sequences:
+            text, _stopped = apply_stop_sequences(text, stop_sequences)
+
+        tool_calls: list[dict] = []
+        if tools_block:
+            text, tool_calls = parse_tool_calls(text, allowed_tool_names)
+
+        if json_mode and not tool_calls:
+            ok_json, normalized, json_err = validate_json_response(text, response_format)
+            if ok_json:
+                text = normalized
+            else:
+                # One in-thread repair turn when the first response wasn't valid JSON.
+                repair_slot, repair_err = await browser_manager.prepare_slot_and_submit(
+                    f"Your previous reply was not valid JSON ({json_err}). "
+                    "Return ONLY valid JSON matching the requested format, with no fences or extra text.",
+                    force_new=False,
+                    thread_id=thread_id,
+                    latest_query=(
+                        f"Your previous reply was not valid JSON ({json_err}). "
+                        "Return ONLY valid JSON matching the requested format, with no fences or extra text."
+                    ),
+                    model=target_model,
+                ) if thread_id else (None, "no_thread")
+                if repair_slot is not None and not repair_err:
+                    rep_ev = None
+                    try:
+                        async for ev in stream_slot_events(repair_slot):
+                            rep_ev = ev
+                    finally:
+                        rep_ok = bool(rep_ev and rep_ev.get("status") == "success")
+                        await browser_manager.release_slot(
+                            repair_slot,
+                            reset_in_background=not (thread_id and rep_ok),
+                            keep_thread=bool(thread_id and rep_ok),
+                        )
+                    if rep_ev and rep_ev.get("status") == "success":
+                        rep_ok_json, rep_norm, _ = validate_json_response(
+                            rep_ev.get("full_text") or "", response_format
+                        )
+                        if rep_ok_json:
+                            text = rep_norm
+
+        if tool_calls:
+            finish = "tool_calls"
+            message: dict = {
+                "role": "assistant",
+                "content": text or None,
+                "tool_calls": tool_calls,
+                "refusal": None,
+            }
+        else:
+            finish = "length" if final_ev.get("mode") == "stream_timeout_partial" else "stop"
+            message = {"role": "assistant", "content": text, "refusal": None}
+
         return {
             "id": completion_id,
             "object": "chat.completion",
@@ -339,7 +408,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
             "choices": [
                 {
                     "index": 0,
-                    "message": {"role": "assistant", "content": text, "refusal": None},
+                    "message": message,
                     "finish_reason": finish,
                     "logprobs": None,
                 }
@@ -362,6 +431,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
 
     async def event_stream():
         sent = ""
+        sent_tool_buffer = ""
         finish = "stop"
         errored = False
         completed = False
@@ -371,6 +441,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
             for attempt in range(3):
                 retry_needed = False
                 buffered = ""
+                sent_tool_buffer = ""
                 async for ev in stream_slot_events(slot, is_disconnected=request.is_disconnected):
                     if ev.get("status") == "cancelled":
                         cancelled = True
@@ -384,9 +455,23 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                         if not ev.get("done"):
                             continue
                     if len(full) > len(sent) and full.startswith(sent):
-                        piece = full[len(sent):]
-                        sent = full
-                        yield make_sse([{"index": 0, "delta": {"content": piece}, "finish_reason": None, "logprobs": None}])
+                        candidate = full
+                        stopped = False
+                        if stop_sequences:
+                            candidate, stopped = apply_stop_sequences(candidate, stop_sequences)
+                        if tools_block and "<tool_call>" in candidate.lower():
+                            sent_tool_buffer = candidate
+                            if not ev.get("done") and not stopped:
+                                continue
+                        elif len(candidate) > len(sent):
+                            piece = candidate[len(sent):]
+                            sent = candidate
+                            yield make_sse([{"index": 0, "delta": {"content": piece}, "finish_reason": None, "logprobs": None}])
+                        if stopped:
+                            completed = True
+                            finish = "stop"
+                            await browser_manager.click_stop_if_visible(slot.page)
+                            break
                     if ev.get("done"):
                         if ev.get("status") != "success":
                             errored = True
@@ -400,6 +485,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                             yield f"data: {json.dumps(err_body)}\n\n"
                         elif attempt < 2 and _is_no_response_fallback(full) and await _retry_no_response_if_needed(slot):
                             sent = ""
+                            sent_tool_buffer = ""
                             retry_needed = True
                         else:
                             completed = True
@@ -410,7 +496,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                     break
                 if retry_needed:
                     continue
-                if buffered and not sent and not errored:
+                if buffered and not sent and not sent_tool_buffer and not errored:
                     sent = buffered
                     yield make_sse([{"index": 0, "delta": {"content": buffered}, "finish_reason": None, "logprobs": None}])
                 break
@@ -420,6 +506,18 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                 browser_manager.record_metric("requests_failed")
                 return
             if not errored:
+                if sent_tool_buffer:
+                    cleaned_text, parsed_calls = parse_tool_calls(sent_tool_buffer, allowed_tool_names)
+                    if parsed_calls:
+                        if len(cleaned_text) > len(sent) and cleaned_text.startswith(sent):
+                            yield make_sse([{"index": 0, "delta": {"content": cleaned_text[len(sent):]}, "finish_reason": None, "logprobs": None}])
+                            sent = cleaned_text
+                        delta_calls = [{"index": i, **tc} for i, tc in enumerate(parsed_calls)]
+                        yield make_sse([{"index": 0, "delta": {"tool_calls": delta_calls}, "finish_reason": None, "logprobs": None}])
+                        finish = "tool_calls"
+                    elif len(sent_tool_buffer) > len(sent) and sent_tool_buffer.startswith(sent):
+                        yield make_sse([{"index": 0, "delta": {"content": sent_tool_buffer[len(sent):]}, "finish_reason": None, "logprobs": None}])
+                        sent = sent_tool_buffer
                 browser_manager.record_metric("requests_ok")
                 yield make_sse([{"index": 0, "delta": {}, "finish_reason": finish, "logprobs": None}])
                 if include_usage:

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from PIL import Image
 
 from app.attachments.loader import Attachment, decode_base64
+from app.browser import selectors as S
 from app.config import settings
 
 if TYPE_CHECKING:
@@ -278,10 +279,8 @@ async def attach_files_to_page(page: Page, files: list[Attachment]) -> str | Non
                         await asyncio.sleep(0.2)
                         break
 
-                add_items = page.locator(
-                    "button[aria-label='Add files'], [role='menuitem'][aria-label='Add files'], [role='menuitem']:has-text('Add files')"
-                )
-                plus_btns = page.locator("button[aria-label*='dd files,'], [aria-label*='dd files,']")
+                add_items = page.locator(S.ADD_FILES_ITEM)
+                plus_btns = page.locator(S.PLUS_MENU_BUTTON)
 
                 async def _is_expanded(btn) -> bool:
                     try:

@@ -10,6 +10,8 @@ from typing import TYPE_CHECKING, AsyncIterator
 
 from selectolax.lexbor import LexborHTMLParser, LexborNode
 
+from app.browser import selectors as S
+from app.browser.diagnostics import capture_failure_snapshot
 from app.config import settings
 
 if TYPE_CHECKING:
@@ -262,13 +264,8 @@ async (message) => {
 }
 """
 
-_NOISE_SELECTOR = (
-    "script, style, noscript, svg, button, "
-    "[data-ignore-copy], [data-xid='Gd7Hsc'], [data-subtree='aimba'], "
-    "[data-key='aimhl'], [role='dialog'], [role='alert'], [role='status'], "
-    "h3.MheKwc, [data-container-id='4'], [data-container-id='rhs-col']"
-)
-_BLOCK_SELECTOR = ".n6owBd.awi2gc, .AHmQrc, ul.XSq4R, ol.XSq4R, table, pre"
+_NOISE_SELECTOR = S.NOISE_SELECTOR
+_BLOCK_SELECTOR = S.BLOCK_SELECTOR
 _ATTACHMENT_BANNER_RE = re.compile(r"^\s*You sent:[^\n]*(?:\n|$)", re.IGNORECASE)
 _THINKING_PLACEHOLDERS = {
     "thinking",
@@ -419,8 +416,8 @@ def _extract_pre_code(block: LexborNode) -> str:
     lang = ""
     parent = block.parent
     while parent is not None:
-        if "rq1a2" in (parent.attributes.get("class") or ""):
-            lbl = parent.css_first(".GlO4G")
+        if S.CODE_WRAPPER_CLASS in (parent.attributes.get("class") or ""):
+            lbl = parent.css_first(S.CODE_LANG_SELECTOR)
             if lbl is not None:
                 lang = lbl.text(separator="").strip().lower()
             break
@@ -517,12 +514,12 @@ def extract_folif_text(raw_html: str) -> tuple[str, str]:
 
     aimfl_blocks = [
         el.text(separator="\n").strip()
-        for el in body.css("[data-subtree='aimfl']")
+        for el in body.css(S.SHORT_ANSWER)
         if el.text(separator="\n").strip()
     ]
     short_answer = aimfl_blocks[-1] if aimfl_blocks else ""
 
-    roots = body.css("[data-target-container-id='5']") or [body]
+    roots = body.css(S.TARGET_ANSWER) or [body]
     full_parts = [part for r in roots if (part := _extract_node_text(r))]
     full_text = "\n\n".join(full_parts).strip()
 
@@ -791,6 +788,12 @@ async def stream_slot_events(
         print(
             f"[STREAM #{slot.slot_id}] Timeout after {settings.max_wait}s: "
             f"url={slot.page.url!r} folif_chunks={len(raw_buffer)} diag={diag}"
+        )
+        await capture_failure_snapshot(
+            slot.page,
+            "stream_timeout",
+            slot_id=slot.slot_id,
+            extra={"folif_chunks": len(raw_buffer), "diag": diag},
         )
         yield {
             "status": "not_found",

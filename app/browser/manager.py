@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 
 from patchright.async_api import BrowserContext, Page, Playwright, async_playwright
 
+from app.browser import selectors as S
+from app.browser.diagnostics import capture_failure_snapshot
 from app.browser.interceptor import INTERCEPTOR_JS, SEND_CHAT_MESSAGE_JS, stream_slot_events
 from app.config import settings
 
@@ -449,7 +451,7 @@ class BrowserManager:
         if not model_name or model_name.strip() == "4 Hydrogen":
             return
         try:
-            plus_btns = page.locator("button[aria-label*='dd files,'], [aria-label*='dd files,']")
+            plus_btns = page.locator(S.PLUS_MENU_BUTTON)
             total = await plus_btns.count()
             if not total:
                 return
@@ -459,10 +461,7 @@ class BrowserManager:
                     continue
                 await btn.click(timeout=3000)
                 await asyncio.sleep(0.45)
-                option = page.locator(
-                    f"[role='menuitemradio'][aria-label='{model_name}'], "
-                    f"[role='menuitemradio'][aria-label^='{model_name}']"
-                ).first
+                option = page.locator(S.MODEL_OPTION_TMPL.format(model=model_name)).first
                 if await option.count() and await option.is_visible():
                     if await option.get_attribute("aria-checked") != "true":
                         await option.click(timeout=3000)
@@ -471,7 +470,7 @@ class BrowserManager:
                 # Dismiss the menu cleanly and wait for the Material backdrop to disappear.
                 await page.mouse.click(10, 10)
                 try:
-                    await page.locator("div.o8Wipc[role='presentation']").first.wait_for(
+                    await page.locator(S.MENU_BACKDROP).first.wait_for(
                         state="detached", timeout=2000
                     )
                 except Exception:
@@ -833,7 +832,7 @@ class BrowserManager:
             return False
         try:
             box = (
-                page.locator(".ITIRGe, textarea, [role='textbox'], div[contenteditable='true']")
+                page.locator(S.INPUT_BOX)
                 .filter(visible=True)
                 .last
             )
@@ -1055,6 +1054,9 @@ class BrowserManager:
                             return None, SubmitError(attach_err, status_code=502, code="attach_failed")
                     if not await self.send_chat_message(slot, first_query):
                         err_obj = self._classify_send_error(slot.last_send_error)
+                        await capture_failure_snapshot(
+                            slot.page, err_obj.code, slot_id=slot.slot_id, extra={"detail": str(err_obj)}
+                        )
                         await self.release_slot(slot)
                         self.record_metric("requests_failed")
                         return None, err_obj
@@ -1087,6 +1089,9 @@ class BrowserManager:
                             return None, SubmitError(attach_err, status_code=502, code="attach_failed")
                     if not await self.send_chat_message(slot, first_query):
                         err_obj = self._classify_send_error(slot.last_send_error)
+                        await capture_failure_snapshot(
+                            slot.page, err_obj.code, slot_id=slot.slot_id, extra={"detail": str(err_obj)}
+                        )
                         await self.release_slot(slot)
                         self.record_metric("requests_failed")
                         return None, err_obj

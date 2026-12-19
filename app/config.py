@@ -65,5 +65,8 @@ class Settings(BaseSettings):
     lens_max_image_side: int = 2048
     lens_max_image_pixels: int = 40_000_000
 
+    # Diagnostics
+    debug_snapshot_dir: Path | None = None
+
 
 settings = Settings()

@@ -1,0 +1,168 @@
+"""Tests for Phase 3 features: selectors, JSON mode cleanup/validation, tool calls, stop sequences, snapshots."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from unittest.mock import AsyncMock, MagicMock
+
+from fastapi.testclient import TestClient
+
+from app.api.format import (
+    apply_stop_sequences,
+    extract_json_text,
+    strip_markdown_fences,
+    validate_json_response,
+)
+from app.api.tools import format_tools_prompt, parse_tool_calls
+from app.browser.diagnostics import capture_failure_snapshot
+from app.config import settings
+from app.main import app
+
+
+def test_json_strip_extract_and_validate():
+    fenced = '```json\n{"a": 1, "b": "ok"}\n```'
+    assert strip_markdown_fences(fenced) == '{"a": 1, "b": "ok"}'
+
+    noisy = 'Sure! Here you go:\n{"a": 1, "b": "ok"}\nHope that helps.'
+    assert extract_json_text(noisy) == '{"a": 1, "b": "ok"}'
+
+    ok, norm, err = validate_json_response(
+        fenced,
+        {"type": "json_schema", "json_schema": {"schema": {"type": "object", "required": ["a", "b"]}}},
+    )
+    assert ok is True
+    assert json.loads(norm) == {"a": 1, "b": "ok"}
+    assert err == ""
+
+    ok2, _, err2 = validate_json_response(
+        '{"a": 1}',
+        {"type": "json_schema", "json_schema": {"schema": {"type": "object", "required": ["a", "b"]}}},
+    )
+    assert ok2 is False
+    assert "b" in err2
+
+    ok3, _, err3 = validate_json_response(
+        "true",
+        {"type": "json_schema", "json_schema": {"schema": {"type": "integer"}}},
+    )
+    assert ok3 is False
+    assert "boolean" in err3
+
+
+def test_stop_sequences():
+    assert apply_stop_sequences("hello STOP world END", ["END", "STOP"]) == ("hello ", True)
+    assert apply_stop_sequences("hello world", ["STOP"]) == ("hello world", False)
+
+
+def test_tool_prompt_and_parsing():
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+            },
+        }
+    ]
+    prompt = format_tools_prompt(tools, tool_choice="required")
+    assert "get_weather" in prompt
+    assert "MUST call" in prompt
+    assert format_tools_prompt(tools, tool_choice="none") == ""
+
+    raw = 'Let me check.\n<tool_call>{"name": "get_weather", "arguments": {"city": "NYC"}}</tool_call>'
+    cleaned, calls = parse_tool_calls(raw, ["get_weather"])
+    assert cleaned == "Let me check."
+    assert len(calls) == 1
+    assert calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(calls[0]["function"]["arguments"]) == {"city": "NYC"}
+    assert calls[0]["id"].startswith("call_")
+
+    # Disallowed tool names ignored
+    cleaned2, calls2 = parse_tool_calls(raw, ["other_tool"])
+    assert calls2 == []
+    assert cleaned2 == raw
+
+
+def test_chat_completions_json_mode_and_tool_calls(monkeypatch):
+    monkeypatch.setattr(settings, "skip_browser", True)
+    monkeypatch.setattr(settings, "proxy_api_key", "")
+    from app.api import openai as openai_mod
+
+    fake_slot = MagicMock()
+    fake_slot.slot_id = 1
+    fake_slot.queue = asyncio.Queue()
+
+    monkeypatch.setattr(openai_mod.browser_manager, "prepare_slot_and_submit", AsyncMock(return_value=(fake_slot, None)))
+    monkeypatch.setattr(openai_mod.browser_manager, "release_slot", AsyncMock(return_value=None))
+    monkeypatch.setattr(openai_mod.browser_manager, "click_stop_if_visible", AsyncMock(return_value=None))
+
+    # 1. JSON fence stripping + stop sequence
+    async def fake_json_stream(_slot, is_disconnected=None):
+        yield {"status": "success", "delta": "", "full_text": '```json\n{"x": 42}\n``` STOP trailing', "done": True}
+
+    monkeypatch.setattr(openai_mod, "stream_slot_events", fake_json_stream)
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "4 Hydrogen",
+                "messages": [{"role": "user", "content": "json"}],
+                "response_format": {"type": "json_object"},
+                "stop": ["STOP"],
+            },
+        )
+        assert r.status_code == 200
+        assert r.json()["choices"][0]["message"]["content"] == '{"x": 42}'
+
+    # 2. Streaming tool call
+    async def fake_tool_stream(_slot, is_disconnected=None):
+        yield {
+            "status": "streaming",
+            "delta": "",
+            "full_text": '<tool_call>{"name": "ping", "arguments": {"host": "1.1.1.1"}}</tool_call>',
+            "done": False,
+        }
+        yield {
+            "status": "success",
+            "delta": "",
+            "full_text": '<tool_call>{"name": "ping", "arguments": {"host": "1.1.1.1"}}</tool_call>',
+            "done": True,
+        }
+
+    monkeypatch.setattr(openai_mod, "stream_slot_events", fake_tool_stream)
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "4 Hydrogen",
+                "messages": [{"role": "user", "content": "ping"}],
+                "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+                "stream": True,
+            },
+        )
+        assert r.status_code == 200
+        assert '"tool_calls"' in r.text
+        assert '"finish_reason": "tool_calls"' in r.text
+        assert '"name": "ping"' in r.text
+
+
+def test_capture_failure_snapshot(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "debug_snapshot_dir", tmp_path)
+    page = MagicMock()
+    page.is_closed.return_value = False
+    page.url = "https://www.google.com/search?udm=50"
+    page.content = AsyncMock(return_value="<html><body>timeout</body></html>")
+    page.screenshot = AsyncMock()
+
+    meta_path = asyncio.run(capture_failure_snapshot(page, "stream timeout", slot_id=2, extra={"chunks": 0}))
+    assert meta_path is not None and meta_path.exists()
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    assert meta["reason"] == "stream timeout"
+    assert meta["slot_id"] == 2
+    assert meta["chunks"] == 0
+    html_files = list(tmp_path.glob("*.html"))
+    assert len(html_files) == 1
+    assert "timeout" in html_files[0].read_text(encoding="utf-8")
+    page.screenshot.assert_awaited_once()
