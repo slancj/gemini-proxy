@@ -172,6 +172,7 @@ class BrowserManager:
             "requests_failed": 0,
             "captcha_hits": 0,
             "crupload_fallback_hits": 0,
+            "web_fallback_retries": 0,
             "restarts": 0,
             "queue_drops": 0,
             "threads_reaped": 0,

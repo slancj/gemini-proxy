@@ -62,6 +62,7 @@ Pass `x-gemini-thread-id: <id>` (or `user` when `ALLOW_USER_AS_THREAD_ID=true`) 
 ### Resilience & Diagnostics
 - **Watchdog auto-restart:** relaunches Chromium/Xvfb automatically if the context crashes (`HEALTH_CHECK_RESTART=true`).
 - **Circuit breaker:** pauses requests with `429` + `Retry-After` after `CIRCUIT_BREAKER_THRESHOLD` (`3`) consecutive CAPTCHA blocks for `CIRCUIT_BREAKER_COOLDOWN` (`60s`).
+- **Web-results fallback recovery:** when Google AI Mode responds to Turn 1 with a `"10 sites\nHere are top web results for exploring this topic:"` SERP list instead of generating an answer, the proxy buffers it (never leaking the links in SSE streams), sends one automatic in-thread follow-up (`WEB_FALLBACK_FOLLOWUP_PROMPT`), and increments `web_fallback_retries` in `/metrics` (`AUTO_FOLLOWUP_ON_WEB_FALLBACK=true`).
 - **Failure snapshots:** set `DEBUG_SNAPSHOT_DIR=./debug_snapshots` to save truncated DOM HTML, metadata JSON, and PNG screenshots on stream timeouts and submit failures (disabled by default).
 
 ## Testing

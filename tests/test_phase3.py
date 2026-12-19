@@ -322,3 +322,81 @@ def test_non_stream_live_block_maps_to_429(monkeypatch):
         )
         assert r.status_code == 429
         assert r.json()["error"]["code"] == "rate_limit_captcha"
+
+
+def test_web_results_fallback_auto_followup_non_stream_and_stream(monkeypatch):
+    from app.api import openai as openai_mod
+    from app.api.openai import _is_web_results_fallback, _might_be_web_results_fallback
+
+    fallback_text = (
+        "10 sites\nHere are top web results for exploring this topic:\n"
+        "GitHub·https://github.com\nSome result"
+    )
+    assert _is_web_results_fallback(fallback_text) is True
+    assert _is_web_results_fallback("Here is the actual answer.") is False
+    assert _might_be_web_results_fallback("10 sites\nHere are") is True
+
+    monkeypatch.setattr(settings, "skip_browser", True)
+    monkeypatch.setattr(settings, "proxy_api_key", "")
+    monkeypatch.setattr(settings, "auto_followup_on_web_fallback", True)
+
+    fake_slot = MagicMock()
+    fake_slot.slot_id = 1
+    fake_slot.queue = asyncio.Queue()
+    fake_slot.clear_queue = MagicMock()
+
+    sent_followups = []
+
+    async def fake_send(_slot, msg):
+        sent_followups.append(msg)
+        return True
+
+    monkeypatch.setattr(openai_mod.browser_manager, "prepare_slot_and_submit", AsyncMock(return_value=(fake_slot, None)))
+    monkeypatch.setattr(openai_mod.browser_manager, "release_slot", AsyncMock(return_value=None))
+    monkeypatch.setattr(openai_mod.browser_manager, "send_chat_message", fake_send)
+
+    # 1. Non-streaming recovery
+    call_idx = 0
+
+    async def fake_stream_ns(_slot, is_disconnected=None):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            yield {"status": "success", "delta": "", "full_text": fallback_text, "done": True}
+        else:
+            yield {"status": "success", "delta": "", "full_text": "Actual direct answer", "done": True}
+
+    monkeypatch.setattr(openai_mod, "stream_slot_events", fake_stream_ns)
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/chat/completions",
+            json={"model": "4 Hydrogen", "messages": [{"role": "user", "content": "q"}]},
+        )
+        assert r.status_code == 200
+        assert r.json()["choices"][0]["message"]["content"] == "Actual direct answer"
+        assert len(sent_followups) == 1
+
+    # 2. Streaming recovery (must never leak search links to SSE client)
+    call_idx = 0
+    sent_followups.clear()
+
+    async def fake_stream_sse(_slot, is_disconnected=None):
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            yield {"status": "streaming", "delta": "10 sites\nHere are", "full_text": "10 sites\nHere are", "done": False}
+            yield {"status": "success", "delta": "", "full_text": fallback_text, "done": True}
+        else:
+            yield {"status": "streaming", "delta": "Recovered!", "full_text": "Recovered!", "done": False}
+            yield {"status": "success", "delta": "", "full_text": "Recovered!", "done": True}
+
+    monkeypatch.setattr(openai_mod, "stream_slot_events", fake_stream_sse)
+    with TestClient(app) as client:
+        r = client.post(
+            "/v1/chat/completions",
+            json={"model": "4 Hydrogen", "messages": [{"role": "user", "content": "q"}], "stream": True},
+        )
+        assert r.status_code == 200
+        assert "top web results" not in r.text
+        assert "Recovered!" in r.text
+        assert len(sent_followups) == 1

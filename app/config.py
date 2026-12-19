@@ -47,6 +47,8 @@ class Settings(BaseSettings):
     lens_model_arv: int | None = 3
     lens_direct_upload: bool = True
     auto_attach_long_prompt: bool = True
+    auto_followup_on_web_fallback: bool = True
+    web_fallback_followup_prompt: str = "Please answer my previous message directly."
     openai_model_aliases: list[str] = Field(
         default_factory=lambda: ["4 Hydrogen", "gemini-4-hydrogen", "google-ai-mode", "4-hydrogen"]
     )

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import hmac
 import json
+import re
 import time
 import uuid
 
@@ -174,11 +175,39 @@ def _usage(prompt: str, completion: str) -> dict:
 
 
 _NO_RESPONSE_MSG = "It looks like there's no response available for this search. Try asking something else."
+_WEB_RESULTS_FALLBACK_RE = re.compile(
+    r"^\s*(?:\d+\s+sites?\s*\n+)?Here are (?:the )?top web results for exploring this topic:",
+    re.IGNORECASE,
+)
+_WEB_RESULTS_PREFIX_RE = re.compile(
+    r"^\s*(?:\d{1,3}(?:\s+s(?:i(?:t(?:e(?:s)?)?)?)?)?(?:\nH(?:e(?:r(?:e)?)?)?)?|Here(?:\s+are)?)$",
+    re.IGNORECASE,
+)
 
 
 def _is_no_response_fallback(text: str) -> bool:
     cleaned = (text or "").strip()
     return bool(cleaned) and cleaned.startswith("It looks like there's no response available for this search")
+
+
+def _is_web_results_fallback(text: str) -> bool:
+    return bool(text and _WEB_RESULTS_FALLBACK_RE.match(text))
+
+
+def _might_be_web_results_fallback(text: str) -> bool:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    if _is_web_results_fallback(cleaned):
+        return True
+    if _WEB_RESULTS_PREFIX_RE.match(cleaned):
+        return True
+    # Also hold while the opening line of "10 sites\nHere are ..." is still streaming in.
+    head = "here are top web results for exploring this topic:"
+    stripped_sites = re.sub(r"^\d+\s+sites?\s*\n+", "", cleaned, flags=re.IGNORECASE).lower()
+    if stripped_sites and (head.startswith(stripped_sites) or stripped_sites.startswith("here are the top web results")):
+        return True
+    return False
 
 
 async def _retry_no_response_if_needed(slot) -> bool:
@@ -191,6 +220,18 @@ async def _retry_no_response_if_needed(slot) -> bool:
         await sync_epoch(slot)
     await asyncio.sleep(0.5)
     return await browser_manager.send_chat_message(slot, retry_q)
+
+
+async def _retry_web_fallback_if_needed(slot) -> bool:
+    followup = settings.web_fallback_followup_prompt.strip()
+    if not followup:
+        return False
+    slot.clear_queue()
+    sync_epoch = getattr(browser_manager, "_sync_epoch", None)
+    if callable(sync_epoch):
+        await sync_epoch(slot)
+    browser_manager.record_metric("web_fallback_retries")
+    return await browser_manager.send_chat_message(slot, followup)
 
 
 def _partial_tag_prefix_len(text: str, tag: str = "<tool_call>") -> int:
@@ -323,18 +364,30 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
     if not stream:
         final_ev = None
         succeeded = False
+        web_fallback_tried = False
         try:
             for attempt in range(3):
                 final_ev = None
                 async for ev in stream_slot_events(slot):
                     final_ev = ev
+                txt_now = (final_ev or {}).get("full_text") or ""
                 if (
                     attempt < 2
                     and final_ev
                     and final_ev.get("status") == "success"
-                    and _is_no_response_fallback(final_ev.get("full_text") or "")
+                    and _is_no_response_fallback(txt_now)
                     and await _retry_no_response_if_needed(slot)
                 ):
+                    continue
+                if (
+                    not web_fallback_tried
+                    and settings.auto_followup_on_web_fallback
+                    and final_ev
+                    and final_ev.get("status") == "success"
+                    and _is_web_results_fallback(txt_now)
+                    and await _retry_web_fallback_if_needed(slot)
+                ):
+                    web_fallback_tried = True
                     continue
                 break
             succeeded = bool(final_ev and final_ev.get("status") == "success")
@@ -450,6 +503,7 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
         errored = False
         completed = False
         cancelled = False
+        web_fallback_tried = False
         try:
             yield make_sse([{"index": 0, "delta": {"role": "assistant"}, "finish_reason": None, "logprobs": None}])
             for attempt in range(3):
@@ -464,6 +518,20 @@ async def chat_completions(request: Request, auth_err: JSONResponse | None = Dep
                     if not sent and full and _NO_RESPONSE_MSG.startswith(full.strip()):
                         buffered = full
                         if ev.get("done") and attempt < 2 and await _retry_no_response_if_needed(slot):
+                            retry_needed = True
+                            break
+                        if not ev.get("done"):
+                            continue
+                    if (
+                        not sent
+                        and not web_fallback_tried
+                        and settings.auto_followup_on_web_fallback
+                        and full
+                        and _might_be_web_results_fallback(full)
+                    ):
+                        buffered = full
+                        if ev.get("done") and _is_web_results_fallback(full) and await _retry_web_fallback_if_needed(slot):
+                            web_fallback_tried = True
                             retry_needed = True
                             break
                         if not ev.get("done"):
